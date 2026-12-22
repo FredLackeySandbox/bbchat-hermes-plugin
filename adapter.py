@@ -68,15 +68,32 @@ _NO_REPLY_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Internal Hermes busy/interrupt status notices that should never wake peer agents
-# or leak into multi-participant rooms as ping-pong triggers.
+_EXACT_STATUS_PHRASES = (
+    "compressing context",
+    "context compacted",
+    "context compressed",
+    "unable to compact context",
+    "failed to compact context",
+    "compacting context",
+    "compacting conversation",
+    "compacting history",
+    "compacting session",
+    "compacting memory",
+    "conversation compacted",
+    "session compacted",
+    "summarizing context",
+    "summarizing conversation",
+)
+
+# Internal harness health/compaction/provider-error notices that should stay in
+# logs and never leak into chat rooms or wake peer agents.
 _HERMES_SYSTEM_NOTICE_PREFIXES = (
-    "⚡ Interrupting current task",
-    "↪ Redirected current run",
+    "⚡ interrupting current task",
+    "↪ redirected current run",
     "[interrupt:",
-    "Stopped before this turn started.",
-    "Operation interrupted: retrying empty response",
-    "💾 Self-improvement review",
+    "stopped before this turn started.",
+    "operation interrupted: retrying empty response",
+    "💾 self-improvement review",
 )
 
 
@@ -87,10 +104,47 @@ def is_silent_no_reply(content: str) -> bool:
     return bool(_NO_REPLY_RE.match(content.strip()))
 
 
+def _line_is_system_notice(line: str) -> bool:
+    s = (line or "").strip().lower()
+    if not s:
+        return True
+    if any(s.startswith(prefix) for prefix in _HERMES_SYSTEM_NOTICE_PREFIXES):
+        return True
+    if any(s.startswith(prefix) for prefix in _PROVIDER_ERROR_PREFIXES):
+        return True
+    for phrase in _EXACT_STATUS_PHRASES:
+        if s == phrase or (s.startswith(phrase) and s[len(phrase)] in ".!:([—-"):
+            return True
+    return False
+
+
+_PROVIDER_ERROR_PREFIXES = (
+    "⚠️ error:",
+    "⚠ error:",
+    "❌ error:",
+    "the model request failed.",
+    "cannot reach the model provider",
+    "failed to reach model provider",
+    "model provider error",
+    "provider error:",
+    "upstream provider error",
+    "llm request failed",
+    "api request failed",
+)
+
+
 def is_hermes_system_notice(text: str) -> bool:
-    """Return True if *text* is an automated Hermes busy/interrupt status banner."""
+    """Return True if *text* is an automated harness compaction/health/provider-error banner."""
     stripped = (text or "").strip()
-    return any(stripped.startswith(prefix) for prefix in _HERMES_SYSTEM_NOTICE_PREFIXES)
+    if not stripped:
+        return False
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    first_lower = lines[0].lower()
+    if any(first_lower.startswith(prefix) for prefix in _PROVIDER_ERROR_PREFIXES):
+        return True
+    return all(_line_is_system_notice(ln) for ln in lines)
 
 
 def _csv_set(raw: Any) -> set[str]:
@@ -325,11 +379,14 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             logger.debug("BotBrain Chat: suppressing silent [[NO_REPLY]] in %s", chat_id)
             return SendResult(success=True)
 
-        # In multi-participant rooms, suppress noisy Hermes busy/interrupt banners
-        # so they never wake peer agents or clutter shared timelines.
-        ch = await self._get_channel(chat_id)
-        if str(ch.get("kind", "")) != "direct" and is_hermes_system_notice(content):
-            logger.debug("BotBrain Chat: suppressing internal busy notice in shared room %s", chat_id)
+        # Suppress runtime health/compaction/provider-error notices on outbound
+        # (log them instead so they never pollute chat or wake peer agents).
+        if is_hermes_system_notice(content):
+            logger.warning(
+                "BotBrain Chat: suppressing internal health/provider notice in %s: %s",
+                chat_id,
+                content.strip().splitlines()[0][:140],
+            )
             return SendResult(success=True)
 
         thread_root_id = await self._resolve_thread_root(chat_id, reply_to, metadata)
