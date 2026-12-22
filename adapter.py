@@ -76,6 +76,7 @@ _HERMES_SYSTEM_NOTICE_PREFIXES = (
     "[interrupt:",
     "Stopped before this turn started.",
     "Operation interrupted: retrying empty response",
+    "💾 Self-improvement review",
 )
 
 
