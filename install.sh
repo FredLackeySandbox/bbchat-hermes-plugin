@@ -140,6 +140,20 @@ if [[ ! -f "${PLUGIN_DIR}/plugin.yaml" ]]; then
   exit 1
 fi
 
+# Install bundled bbchat-hermes-skill into $HERMES_HOME/skills/bbchat-hermes-skill
+SKILL_SRC=""
+if [[ -n "$SOURCE_DIR" && -f "${SOURCE_DIR}/skills/bbchat-hermes-skill/SKILL.md" ]]; then
+  SKILL_SRC="${SOURCE_DIR}/skills/bbchat-hermes-skill/SKILL.md"
+elif [[ -f "${PLUGIN_DIR}/skills/bbchat-hermes-skill/SKILL.md" ]]; then
+  SKILL_SRC="${PLUGIN_DIR}/skills/bbchat-hermes-skill/SKILL.md"
+fi
+if [[ -n "$SKILL_SRC" ]]; then
+  SKILL_DEST_DIR="${TARGET_HOME}/skills/bbchat-hermes-skill"
+  mkdir -p "$SKILL_DEST_DIR"
+  cp "$SKILL_SRC" "${SKILL_DEST_DIR}/SKILL.md"
+  echo "[bbchat] Installed skill bbchat-hermes-skill -> ${SKILL_DEST_DIR}/SKILL.md"
+fi
+
 # Idempotently upsert key=value in $ENV_FILE
 upsert_env() {
   local key="$1"

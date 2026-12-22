@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -70,6 +71,31 @@ def _http_get_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:400]
+        return {"error": f"HTTP {exc.code}: {body}"}
+    except Exception as exc:
+        return {"error": f"Request failed: {exc}"}
+
+
+def _http_post_json(path: str, payload: dict[str, Any]) -> Any:
+    base_url, token = resolve_bbchat_credentials()
+    if not base_url or not token:
+        return {"error": "BBCHAT_URL and BBCHAT_TOKEN (or BBCHAT_PROFILE) are not configured."}
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {"ok": True}
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:400]
         return {"error": f"HTTP {exc.code}: {body}"}
@@ -216,6 +242,37 @@ def _tools_available() -> bool:
     return bool(url and token)
 
 
+_COMMON_EMOJI_SHORTCODES = {
+    "👍": "+1",
+    "👎": "-1",
+    "👀": "eyes",
+    "✅": "white_check_mark",
+    "❤️": "heart",
+    "❤": "heart",
+    "🔥": "fire",
+    "🎉": "tada",
+    "🙌": "raised_hands",
+    "🚀": "rocket",
+    "😂": "joy",
+    "💡": "bulb",
+    "🙏": "pray",
+    "👋": "wave",
+    "✨": "sparkles",
+}
+
+
+def _handle_react(args: dict[str, Any], **kwargs: Any) -> str:
+    msg_id = str(args.get("message_id") or "").strip()
+    emoji = str(args.get("emoji") or "").strip()
+    shortcode = str(args.get("shortcode") or "").strip().strip(":")
+    if not msg_id or not emoji:
+        return json.dumps({"error": "message_id and emoji are required"})
+    if not shortcode:
+        shortcode = _COMMON_EMOJI_SHORTCODES.get(emoji, re.sub(r"[^a-zA-Z0-9_+-]+", "_", emoji).strip("_") or "emoji")
+    data = _http_post_json(f"/v1/messages/{msg_id}/reactions", {"emoji": emoji, "shortcode": shortcode})
+    return json.dumps({"ok": True, "message_id": msg_id, "emoji": emoji, "shortcode": shortcode, "result": data}, ensure_ascii=False)
+
+
 def register_bbchat_tools(ctx: Any) -> None:
     """Register BotBrain Chat search, thread, channel, and user lookup tools on PluginContext."""
     specs: list[tuple[str, str, dict[str, Any], Callable[..., str]]] = [
@@ -305,6 +362,27 @@ def register_bbchat_tools(ctx: Any) -> None:
                 },
             },
             _handle_list_users,
+        ),
+        (
+            "bbchat_react",
+            "Add or toggle an emoji reaction on a BotBrain Chat message without posting a chat reply.",
+            {
+                "name": "bbchat_react",
+                "description": (
+                    "Add or toggle an emoji reaction (e.g. 👍, 👀, ✅, 🎉) on a BotBrain Chat message. "
+                    "Prefer this paired with [[NO_REPLY]] for lightweight acknowledgments so you don't spam the room or wake other agents."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message_id": {"type": "string", "description": "Target message UUID"},
+                        "emoji": {"type": "string", "description": "Unicode emoji character (e.g. 👍, 👀, ✅)"},
+                        "shortcode": {"type": "string", "description": "Optional shortcode without colons (e.g. +1, eyes, white_check_mark)"},
+                    },
+                    "required": ["message_id", "emoji"],
+                },
+            },
+            _handle_react,
         ),
     ]
 

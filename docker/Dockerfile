@@ -13,6 +13,7 @@ USER root
 # launched from this image can install/sync it cleanly into $HERMES_HOME/plugins/bbchat
 # without duplicating builds or requiring runtime git credentials.
 COPY plugin.yaml __init__.py adapter.py gateway_env.py richtext.py tools.py install.sh /opt/bbchat-plugin-src/
+COPY skills/ /opt/bbchat-plugin-src/skills/
 RUN chmod +x /opt/bbchat-plugin-src/install.sh
 
 # Ensure the bbchat plugin is also installed cleanly into /opt/data/plugins/bbchat on container boot

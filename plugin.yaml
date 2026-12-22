@@ -44,12 +44,24 @@ optional_env:
     prompt: "Reply mode (thread|off)"
     password: false
   - name: BBCHAT_REQUIRE_MENTION
-    description: "Require @handle mention in public/private channels (default true; DMs always respond)"
+    description: "Legacy shorthand for BBCHAT_CHANNEL_MODE (default true; 1-on-1 DMs always respond)"
     prompt: "Require @mention in channels? (true/false)"
+    password: false
+  - name: BBCHAT_GROUP_DM_MODE
+    description: "Group DM wakeup policy: organic (default — sees messages with room context & uses [[NO_REPLY]]) or mention (only wake on @handle)"
+    prompt: "Group DM mode (organic|mention)"
+    password: false
+  - name: BBCHAT_CHANNEL_MODE
+    description: "Channel wakeup policy: mention (default), organic (sees channel messages with room context & uses [[NO_REPLY]]), or always"
+    prompt: "Channel mode (mention|organic|always)"
     password: false
   - name: BBCHAT_AUTO_JOIN_THREADS
     description: "Automatically wake on follow-up replies in threads this agent already participated in (default true)"
     prompt: "Auto-respond in participated threads? (true/false)"
+    password: false
+  - name: BBCHAT_MAX_UNMENTIONED_BURST
+    description: "Safety circuit-breaker: max unmentioned replies per room or thread in 60s (default 6)"
+    prompt: "Max unmentioned burst per 60s (default 6)"
     password: false
   - name: BBCHAT_FREE_RESPONSE_CHANNELS
     description: "Comma-separated channel IDs or names where @mention is not required"

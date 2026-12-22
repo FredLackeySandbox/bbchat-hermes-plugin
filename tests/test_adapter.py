@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -31,3 +32,23 @@ def test_markdown_to_richtext_code_block_and_quote() -> None:
     code = next(b for b in doc["blocks"] if b["type"] == "code_block")
     assert code["language"] == "rust"
     assert "fn main()" in code["code"]
+
+
+def test_no_reply_sentinel_patterns() -> None:
+    pat = re.compile(
+        r"^\s*(?:[`*_~]*)(?:\[\[\s*NO_REPLY\s*\]\]|\[\s*NO_REPLY\s*\]|<\s*no_reply\s*/?>)(?:[`*_~]*)\s*$",
+        flags=re.IGNORECASE,
+    )
+    for silent in ("[[NO_REPLY]]", "  [[no_reply]]  ", "`[[NO_REPLY]]`", "[NO_REPLY]", "<no_reply/>"):
+        assert pat.match(silent), f"Expected {silent!r} to match silent sentinel"
+    for spoken in ("Good morning!", "I think [[NO_REPLY]] is cool", "No reply needed."):
+        assert not pat.match(spoken), f"Did not expect {spoken!r} to match silent sentinel"
+
+
+def test_bundled_skill_present() -> None:
+    skill = Path(__file__).resolve().parent.parent / "skills" / "bbchat-hermes-skill" / "SKILL.md"
+    assert skill.is_file()
+    text = skill.read_text(encoding="utf-8")
+    assert "name: bbchat-hermes-skill" in text
+    assert "[[NO_REPLY]]" in text
+    assert "bbchat_react" in text

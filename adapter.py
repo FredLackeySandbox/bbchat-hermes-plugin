@@ -62,6 +62,35 @@ _CHANNEL_KIND_TO_CHAT_TYPE = {
     "private": "group",
 }
 
+# Sentinel returned by the agent when it organically decides NOT to reply.
+_NO_REPLY_RE = re.compile(
+    r"^\s*(?:[`*_~]*)(?:\[\[\s*NO_REPLY\s*\]\]|\[\s*NO_REPLY\s*\]|<\s*no_reply\s*/?>)(?:[`*_~]*)\s*$",
+    flags=re.IGNORECASE,
+)
+
+# Internal Hermes busy/interrupt status notices that should never wake peer agents
+# or leak into multi-participant rooms as ping-pong triggers.
+_HERMES_SYSTEM_NOTICE_PREFIXES = (
+    "⚡ Interrupting current task",
+    "↪ Redirected current run",
+    "[interrupt:",
+    "Stopped before this turn started.",
+    "Operation interrupted: retrying empty response",
+)
+
+
+def is_silent_no_reply(content: str) -> bool:
+    """Return True if the model intentionally requested silence via [[NO_REPLY]]."""
+    if not content:
+        return True
+    return bool(_NO_REPLY_RE.match(content.strip()))
+
+
+def is_hermes_system_notice(text: str) -> bool:
+    """Return True if *text* is an automated Hermes busy/interrupt status banner."""
+    stripped = (text or "").strip()
+    return any(stripped.startswith(prefix) for prefix in _HERMES_SYSTEM_NOTICE_PREFIXES)
+
 
 def _csv_set(raw: Any) -> set[str]:
     if not raw:
@@ -138,7 +167,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._users_cache: dict[str, dict[str, Any]] = {}
         self._participated_threads: set[str] = set()
         self._backfilled_threads: set[str] = set()
-        self._thread_reply_times: dict[str, list[float]] = {}
+        self._unmentioned_reply_times: dict[str, list[float]] = {}
 
         self._reply_mode: str = str(
             _extra_or_secret(self.config.extra, "reply_mode", "BBCHAT_REPLY_MODE", "thread")
@@ -291,7 +320,15 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        if not content:
+        if not content or is_silent_no_reply(content):
+            logger.debug("BotBrain Chat: suppressing silent [[NO_REPLY]] in %s", chat_id)
+            return SendResult(success=True)
+
+        # In multi-participant rooms, suppress noisy Hermes busy/interrupt banners
+        # so they never wake peer agents or clutter shared timelines.
+        ch = await self._get_channel(chat_id)
+        if str(ch.get("kind", "")) != "direct" and is_hermes_system_notice(content):
+            logger.debug("BotBrain Chat: suppressing internal busy notice in shared room %s", chat_id)
             return SendResult(success=True)
 
         thread_root_id = await self._resolve_thread_root(chat_id, reply_to, metadata)
@@ -308,12 +345,13 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             if not isinstance(saved, dict) or not saved.get("id"):
                 return SendResult(success=False, error="Failed to send message to BotBrain Chat")
             msg_id = str(saved["id"])
+            bucket = thread_root_id or chat_id
+            now = time.monotonic()
+            recent = [t for t in self._unmentioned_reply_times.get(bucket, []) if now - t < 60.0]
+            recent.append(now)
+            self._unmentioned_reply_times[bucket] = recent
             if thread_root_id:
                 self._participated_threads.add(thread_root_id)
-                now = time.monotonic()
-                recent = [t for t in self._thread_reply_times.get(thread_root_id, []) if now - t < 60.0]
-                recent.append(now)
-                self._thread_reply_times[thread_root_id] = recent
             else:
                 self._participated_threads.add(msg_id)
             result = SendResult(success=True, message_id=msg_id)
@@ -527,6 +565,58 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         lines.append("[Latest message:]")
         return "\n".join(lines) + "\n"
 
+    def _extract_other_mentions(self, plain_text: str) -> list[str]:
+        """Return deduplicated @handles mentioned in *plain_text* other than this agent."""
+        my_handle = (self._bot_handle or "").lower()
+        found: list[str] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_.-]+)", plain_text):
+            h = m.group(1).lower()
+            if h == my_handle or h in seen:
+                continue
+            seen.add(h)
+            found.append(f"@{h}")
+        return found
+
+    async def _build_room_context_header(
+        self,
+        ch: dict[str, Any],
+        author: dict[str, Any],
+        msg_id: str,
+        has_mention: bool,
+        other_mentions: list[str],
+        thread_root_id: Optional[str],
+    ) -> str:
+        ch_kind = str(ch.get("kind", "public"))
+        ch_name = str(ch.get("name", ""))
+        room_label = {
+            "direct": "dm",
+            "group_direct": f'group_dm ("{ch_name}")',
+            "public": f"channel (#{ch_name})",
+            "private": f"private_channel (#{ch_name})",
+        }.get(ch_kind, ch_kind)
+
+        member_handles: list[str] = []
+        for uid in (ch.get("member_ids") or [])[:10]:
+            u = await self._get_user(str(uid))
+            h = u.get("handle")
+            if h:
+                member_handles.append(f"@{h}")
+        members_str = ", ".join(member_handles) if member_handles else "unknown"
+
+        sender_name = author.get("display_name") or author.get("handle") or "Member"
+        sender_handle = author.get("handle") or ""
+        sender_str = f"{sender_name} (@{sender_handle})" if sender_handle else sender_name
+        others_str = ", ".join(other_mentions) if other_mentions else "none"
+        scope_str = f"thread (root={thread_root_id})" if thread_root_id else "top-level"
+        my_tag = f"@{self._bot_handle}" if self._bot_handle else "me"
+
+        return (
+            f"[bbchat context: you={my_tag} | room={room_label} | members={members_str} | "
+            f"sender={sender_str} | message_id={msg_id} | mentioned_me={'yes' if has_mention else 'no'} | "
+            f"mentioned_others={others_str} | scope={scope_str}]\n"
+        )
+
     async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
         if frame.get("type") != "event":
             return
@@ -567,19 +657,27 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         ch = await self._get_channel(channel_id)
         ch_kind = str(ch.get("kind", "public"))
         ch_name = str(ch.get("name", channel_id))
-        is_dm = ch_kind in {"direct", "group_direct"}
+        is_direct_1on1 = ch_kind == "direct"
+        is_group_dm = ch_kind == "group_direct"
+        is_any_dm = is_direct_1on1 or is_group_dm
         plain_text = str(msg.get("plain_text", "") or "").strip()
         thread_root_id = msg.get("thread_root_id")
 
-        # Channel whitelist check (matches by UUID or channel name)
+        # Ignore empty messages and automated Hermes busy/interrupt status notices
+        if not plain_text or is_hermes_system_notice(plain_text):
+            return
+
+        # Channel whitelist check (matches by UUID or channel name; applies to channels)
         allowed_channels = _csv_set(
             _extra_or_secret(self.config.extra, "allowed_channels", "BBCHAT_ALLOWED_CHANNELS", "", blank_is_unset=False)
         )
-        if allowed_channels and not is_dm:
+        if allowed_channels and not is_any_dm:
             if channel_id.lower() not in allowed_channels and ch_name.lower() not in allowed_channels:
                 return
 
         has_mention = self._mentions_me(plain_text, msg.get("body"))
+        other_mentions = self._extract_other_mentions(plain_text)
+
         auto_join_threads = _truthy(
             _extra_or_secret(self.config.extra, "auto_join_threads", "BBCHAT_AUTO_JOIN_THREADS", "true"),
             default=True,
@@ -587,33 +685,59 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         in_participated_thread = bool(
             auto_join_threads and thread_root_id and str(thread_root_id) in self._participated_threads
         )
-        # Safety cap: prevent runaway agent-to-agent ping-pong in shared threads
-        if in_participated_thread and not has_mention and thread_root_id:
-            now = time.monotonic()
-            recent = [t for t in self._thread_reply_times.get(str(thread_root_id), []) if now - t < 60.0]
-            self._thread_reply_times[str(thread_root_id)] = recent
-            if len(recent) >= 6:
-                logger.info(
-                    "BotBrain Chat: throttling unmentioned auto-wake in thread %s (%d replies in 60s)",
-                    thread_root_id,
-                    len(recent),
-                )
-                return
 
-        # Channel gating (DMs always wake; channels wake on @mention, participated thread, or free-response)
-        if not is_dm:
+        # Configurable room wakeup modes:
+        # - 1-on-1 direct DM: always wakes
+        # - Group DM: BBCHAT_GROUP_DM_MODE = organic (default) | mention
+        # - Channel:  BBCHAT_CHANNEL_MODE = mention (default) | organic | always
+        group_dm_mode = str(
+            _extra_or_secret(self.config.extra, "group_dm_mode", "BBCHAT_GROUP_DM_MODE", "organic")
+        ).strip().lower()
+
+        raw_channel_mode = str(
+            _extra_or_secret(self.config.extra, "channel_mode", "BBCHAT_CHANNEL_MODE", "")
+        ).strip().lower()
+        if not raw_channel_mode:
             require_mention = _truthy(
                 _extra_or_secret(self.config.extra, "require_mention", "BBCHAT_REQUIRE_MENTION", "true"),
                 default=True,
             )
+            channel_mode = "mention" if require_mention else "organic"
+        else:
+            channel_mode = raw_channel_mode
+
+        if is_group_dm:
+            if group_dm_mode == "mention" and not has_mention and not in_participated_thread:
+                return
+        elif not is_direct_1on1:
             free_channels = _csv_set(
                 _extra_or_secret(
                     self.config.extra, "free_response_channels", "BBCHAT_FREE_RESPONSE_CHANNELS", "", blank_is_unset=False
                 )
             )
             is_free = channel_id.lower() in free_channels or ch_name.lower() in free_channels
-            if require_mention and not is_free and not has_mention and not in_participated_thread:
+            if channel_mode == "mention" and not is_free and not has_mention and not in_participated_thread:
                 return
+
+        # Universal safety circuit-breaker for unmentioned replies in multi-participant rooms/threads
+        bucket = str(thread_root_id) if thread_root_id else channel_id
+        if has_mention:
+            self._unmentioned_reply_times.pop(bucket, None)
+        elif not is_direct_1on1:
+            max_burst = int(
+                _extra_or_secret(self.config.extra, "max_unmentioned_burst", "BBCHAT_MAX_UNMENTIONED_BURST", "6")
+            )
+            if max_burst > 0:
+                now = time.monotonic()
+                recent = [t for t in self._unmentioned_reply_times.get(bucket, []) if now - t < 60.0]
+                self._unmentioned_reply_times[bucket] = recent
+                if len(recent) >= max_burst:
+                    logger.info(
+                        "BotBrain Chat: circuit-breaker pausing unmentioned auto-wake in %s (%d replies in 60s)",
+                        bucket,
+                        len(recent),
+                    )
+                    return
 
         clean_text = self._strip_my_mention(plain_text) if has_mention else plain_text
         if not clean_text:
@@ -621,7 +745,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
         # Determine thread_id for Hermes session isolation & reply routing
         effective_thread_id: Optional[str] = str(thread_root_id) if thread_root_id else None
-        if not effective_thread_id and not is_dm and self._reply_mode == "thread":
+        if not effective_thread_id and not is_any_dm and self._reply_mode == "thread":
             effective_thread_id = msg_id
 
         # Mid-thread cold-start context backfill
@@ -637,6 +761,14 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         author = await self._get_user(author_id)
         author_handle = str(author.get("handle") or author_id)
         chat_type = _CHANNEL_KIND_TO_CHAT_TYPE.get(ch_kind, "channel")
+
+        # Add compact situational awareness header for Group DMs, channels, and threads
+        # (skip slash commands so Hermes command parsing works natively)
+        if not clean_text.startswith("/") and not is_direct_1on1:
+            header = await self._build_room_context_header(
+                ch, author, msg_id, has_mention, other_mentions, str(thread_root_id) if thread_root_id else None
+            )
+            clean_text = header + clean_text
 
         source = self.build_source(
             chat_id=channel_id,
@@ -754,10 +886,13 @@ _ENV_SPEC = (
     ("BBCHAT_CONFIG_PATH", "config_path", str),
     ("BBCHAT_REPLY_MODE", "reply_mode", str),
     ("BBCHAT_REQUIRE_MENTION", "require_mention", str),
+    ("BBCHAT_GROUP_DM_MODE", "group_dm_mode", str),
+    ("BBCHAT_CHANNEL_MODE", "channel_mode", str),
     ("BBCHAT_AUTO_JOIN_THREADS", "auto_join_threads", str),
     ("BBCHAT_FREE_RESPONSE_CHANNELS", "free_response_channels", str),
     ("BBCHAT_ALLOWED_CHANNELS", "allowed_channels", str),
     ("BBCHAT_THREAD_BACKFILL_LIMIT", "thread_backfill_limit", str),
+    ("BBCHAT_MAX_UNMENTIONED_BURST", "max_unmentioned_burst", str),
 )
 
 _YAML_BRIDGE = (
@@ -766,9 +901,12 @@ _YAML_BRIDGE = (
     ("profile", "BBCHAT_PROFILE", "str"),
     ("reply_mode", "BBCHAT_REPLY_MODE", "lower"),
     ("require_mention", "BBCHAT_REQUIRE_MENTION", "lower"),
+    ("group_dm_mode", "BBCHAT_GROUP_DM_MODE", "lower"),
+    ("channel_mode", "BBCHAT_CHANNEL_MODE", "lower"),
     ("auto_join_threads", "BBCHAT_AUTO_JOIN_THREADS", "lower"),
     ("free_response_channels", "BBCHAT_FREE_RESPONSE_CHANNELS", "csv"),
     ("allowed_channels", "BBCHAT_ALLOWED_CHANNELS", "csv"),
+    ("max_unmentioned_burst", "BBCHAT_MAX_UNMENTIONED_BURST", "str"),
 )
 
 
@@ -788,11 +926,16 @@ def _apply_yaml_config(yaml_cfg: dict, bbchat_cfg: dict) -> Optional[dict]:
 
 
 _PLATFORM_HINT = (
-    "You are communicating natively inside a BotBrain Chat workspace (Slack-parity self-hosted chat). "
+    "You are communicating natively as a first-class teammate inside a BotBrain Chat workspace (Slack-parity self-hosted chat). "
     "Use clean Markdown/Slack formatting (*bold*, _italic_, `inline code`, fenced ```code blocks```, > blockquotes, and lists). "
-    "You are a first-class workspace member with your own handle and threads. "
-    "Use bbchat_search_messages, bbchat_get_thread, bbchat_read_channel, bbchat_list_channels, and bbchat_list_users "
-    "whenever you need associated messages or context from other channels or threads."
+    "CRITICAL SOCIAL ETIQUETTE (see skill `bbchat-hermes-skill`): In Group DMs, channels, and threads, every inbound message includes a "
+    "`[bbchat context: ...]` header showing the room, members, sender, message_id, and who was @mentioned. "
+    "You do NOT need to reply to every message. If a message is addressed to someone else, is another teammate/agent greeting or answering the user, "
+    "is a closing acknowledgment ('thanks', 'sounds good', '👍', 'I'll pause here'), or the user asks you to stop/pause, respond with ONLY the exact "
+    "sentinel `[[NO_REPLY]]` (never write prose like 'No reply needed' or 'Stopped' in a shared room—posting prose wakes other agents!). "
+    "For lightweight acknowledgments in shared rooms, you may call `bbchat_react(message_id, '👍')` and then output `[[NO_REPLY]]`. "
+    "Use `bbchat_search_messages`, `bbchat_get_thread`, `bbchat_read_channel`, `bbchat_list_channels`, `bbchat_list_users`, and `bbchat_react` "
+    "whenever helpful."
 )
 
 
