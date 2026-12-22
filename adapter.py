@@ -272,12 +272,15 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
     # --- Outbound delivery ---
 
-    def _resolve_thread_root(
-        self, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
+    async def _resolve_thread_root(
+        self, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
     ) -> Optional[str]:
         if isinstance(metadata, dict) and metadata.get("thread_id"):
             return str(metadata["thread_id"])
-        if reply_to:
+        ch = await self._get_channel(chat_id)
+        if str(ch.get("kind", "")) in {"direct", "group_direct"}:
+            return None
+        if self._reply_mode == "thread" and reply_to:
             return str(reply_to)
         return None
 
@@ -291,7 +294,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
-        thread_root_id = self._resolve_thread_root(reply_to, metadata)
+        thread_root_id = await self._resolve_thread_root(chat_id, reply_to, metadata)
         result = SendResult(success=True)
         for chunk in self.truncate_message(content, MAX_MESSAGE_LENGTH):
             payload: dict[str, Any] = {
@@ -373,7 +376,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         if mime.startswith("text/") or mime == "application/json":
             preview_text = raw[:2048].decode("utf-8", errors="replace")
 
-        thread_root_id = self._resolve_thread_root(reply_to, metadata)
+        thread_root_id = await self._resolve_thread_root(chat_id, reply_to, metadata)
         payload = {
             "body": markdown_to_richtext(caption or f"Attached `{fname}`"),
             "thread_root_id": thread_root_id,
