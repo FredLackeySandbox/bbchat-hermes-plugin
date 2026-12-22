@@ -1,22 +1,12 @@
-"""BotBrain Chat env -> gateway config bridge (``PlatformEntry.env_overrides``)."""
+"""BotBrain Chat env -> gateway config bridge (``PlatformEntry.env_enablement_fn``).
 
-from gateway.config import Platform
-from gateway.platform_env import EnvCred, home_step
-
-PLATFORM_BBCHAT = Platform("bbchat")
+External user plugins cannot instantiate ``Platform("bbchat")`` at module import
+time because the dynamic enum member is created when ``ctx.register_platform``
+runs. Instead, credentials and options are seeded lazily through
+``env_enablement_fn`` and resolved at adapter construction time.
+"""
 
 ENV_ENABLE_CREDENTIALS = ("BBCHAT_TOKEN", "BBCHAT_PROFILE")
-
-ENV_OVERRIDES = (
-    EnvCred(
-        PLATFORM_BBCHAT,
-        ("BBCHAT_TOKEN",),
-        token="BBCHAT_TOKEN",
-        warn_missing=("BBCHAT_URL", "BBCHAT_TOKEN set but BBCHAT_URL is missing"),
-        fixed=(("url", "BBCHAT_URL"),),
-    ),
-    home_step(PLATFORM_BBCHAT, "BBCHAT_HOME_CHANNEL"),
-)
 
 AUTHZ = {
     "allowed_users_env": "BBCHAT_ALLOWED_USERS",

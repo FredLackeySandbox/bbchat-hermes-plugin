@@ -201,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                             "object": "model",
                             "created": 1700000000,
                             "owned_by": "botbrain-local",
-                            "context_length": 32768,
+                            "context_length": 131072,
                         }
                     ],
                 },

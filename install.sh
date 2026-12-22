@@ -177,6 +177,15 @@ if [[ -n "$BBCHAT_URL_ARG" || -n "$BBCHAT_TOKEN_ARG" || -n "$BBCHAT_PROFILE_ARG"
   echo "[bbchat] Updated ${ENV_FILE} (mode 0600)"
 fi
 
+# Ensure plugin is enabled in Hermes config
+if command -v hermes >/dev/null 2>&1; then
+  if [[ -n "$HERMES_PROFILE" ]]; then
+    hermes -p "$HERMES_PROFILE" plugins enable "${PLUGIN_NAME}" >/dev/null 2>&1 || true
+  else
+    hermes plugins enable "${PLUGIN_NAME}" >/dev/null 2>&1 || true
+  fi
+fi
+
 # Restart running gateway if requested and available
 if [[ "$NO_RESTART" != "true" ]] && command -v hermes >/dev/null 2>&1; then
   echo "[bbchat] Restarting Hermes gateway ..."

@@ -48,7 +48,7 @@ from .tools import register_bbchat_tools, resolve_bbchat_credentials
 
 logger = logging.getLogger(__name__)
 
-PLATFORM_BBCHAT = Platform("bbchat")
+PLATFORM_NAME = "bbchat"
 MAX_MESSAGE_LENGTH = 8000
 
 _RECONNECT_BASE_DELAY = 2.0
@@ -115,7 +115,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
     serial_receive_loop = True
 
     def __init__(self, config: PlatformConfig):
-        super().__init__(config, PLATFORM_BBCHAT)
+        super().__init__(config, Platform(PLATFORM_NAME))
         merged_extra = dict(getattr(config, "extra", None) or {})
         if getattr(config, "token", None):
             merged_extra["token"] = config.token
@@ -629,6 +629,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             self._participated_threads.add(str(thread_root_id))
         elif effective_thread_id:
             self._participated_threads.add(effective_thread_id)
+            self._backfilled_threads.add(effective_thread_id)
 
         author = await self._get_user(author_id)
         author_handle = str(author.get("handle") or author_id)
@@ -818,7 +819,6 @@ def register(ctx: Any) -> None:
         allow_update_command=True,
         platform_hint=_PLATFORM_HINT,
         display_tier="medium",
-        env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS,
         **gateway_env.AUTHZ,
     )
