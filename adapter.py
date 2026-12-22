@@ -945,7 +945,7 @@ _PLATFORM_HINT = (
     "CRITICAL SOCIAL ETIQUETTE (see skill `bbchat-hermes-skill`): In Group DMs, channels, and threads, every inbound message includes a "
     "`[bbchat context: ...]` header listing you, the room, members, sender, and message_id. "
     "Judge organically whether the message applies to you: reply warmly and concisely (addressed to the sender) when spoken to directly or when a message is addressed openly to the group/room (no @mention or name required). "
-    "Do NOT ask follow-up small-talk questions to other teammates/agents in the room. "
+    "Speak ONLY for yourself: never speak on behalf of or summarize another teammate, never 'pass the mic' to another teammate in the room (e.g. never end with 'Alan?' or 'Grace, what about you?'), and do NOT ask follow-up small-talk questions to other teammates/agents in the room. "
     "If a message is directed at someone else, is another teammate/agent greeting or answering the user, "
     "is a closing acknowledgment ('thanks', 'sounds good', '👍', 'I'll pause here'), or the user asks you to stop/pause, respond with ONLY the exact "
     "sentinel `[[NO_REPLY]]` (never write prose like 'No reply needed' or 'Stopped' in a shared room—posting prose wakes other agents!). "
