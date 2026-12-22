@@ -9,6 +9,8 @@
 #   docker exec -it -u hermes hermes-ada hermes auth add openai-codex
 #   docker exec -it -u hermes hermes-alan hermes auth add openai-codex
 
+name: bbchat-hermes-agents
+
 services:
   hermes-ada:
     image: bbchat-hermes-base:latest
