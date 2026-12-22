@@ -1,0 +1,825 @@
+"""BotBrain Chat native gateway adapter for Hermes Agent.
+
+Connects to any self-hosted BotBrain Chat server over its real-time WebSocket
+(``/ws?token=...&after_seq=...``) and REST API (``/v1/*``) using a standard
+Personal Access Token (``bbpat_...``).
+
+Features:
+- Real-time push wakeup on DMs, @handle mentions, free-response channels, and
+  threads this agent has already participated in.
+- Deterministic thread-to-session isolation via ``self.build_source(...)``.
+- Automatic mid-thread context backfill on cold-start mentions so Hermes sees
+  prior messages before replying.
+- Native typing indicators over WebSocket, live streaming edits via
+  ``PATCH /v1/messages/{id}``, local file/image attachments, and read-cursor acks.
+- Automatic reconnect with exponential backoff + ``after_seq`` event replay.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import mimetypes
+import os
+import random
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote as _quote
+
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms._shared import (
+    apply_yaml_bridge as _apply_yaml_bridge,
+    extra_or_secret as _extra_or_secret,
+    get_scoped_secret as _get_scoped_secret,
+    seed_extra_from_env as _seed_extra_from_env,
+    send_error,
+)
+from gateway.platforms.base import BasePlatformAdapter, SendResult, gateway_trust_env
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task
+
+from .richtext import markdown_to_richtext
+from .tools import register_bbchat_tools, resolve_bbchat_credentials
+
+logger = logging.getLogger(__name__)
+
+PLATFORM_BBCHAT = Platform("bbchat")
+MAX_MESSAGE_LENGTH = 8000
+
+_RECONNECT_BASE_DELAY = 2.0
+_RECONNECT_MAX_DELAY = 60.0
+_RECONNECT_JITTER = 0.2
+
+_CHANNEL_KIND_TO_CHAT_TYPE = {
+    "direct": "dm",
+    "group_direct": "group",
+    "public": "channel",
+    "private": "group",
+}
+
+
+def _csv_set(raw: Any) -> set[str]:
+    if not raw:
+        return set()
+    items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split(",")
+    return {str(x).strip().lstrip("#").lower() for x in items if str(x).strip()}
+
+
+def _truthy(raw: Any, default: bool = False) -> bool:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def check_bbchat_requirements() -> bool:
+    try:
+        import aiohttp  # noqa: F401
+        return True
+    except ImportError:
+        logger.warning("BotBrain Chat: aiohttp not installed")
+        return False
+
+
+def validate_bbchat_config(config: PlatformConfig) -> bool:
+    extra = getattr(config, "extra", None) or {}
+    merged = dict(extra)
+    if getattr(config, "token", None):
+        merged["token"] = config.token
+    url, token = resolve_bbchat_credentials(merged)
+    if not url or not token:
+        logger.debug("BotBrain Chat: BBCHAT_URL/BBCHAT_TOKEN (or BBCHAT_PROFILE) not set")
+        return False
+    return True
+
+
+def _is_connected(config: Any = None) -> bool:
+    extra = getattr(config, "extra", None) if config is not None else None
+    merged = dict(extra) if isinstance(extra, dict) else {}
+    if config is not None and getattr(config, "token", None):
+        merged["token"] = config.token
+    url, token = resolve_bbchat_credentials(merged)
+    return bool(url and token)
+
+
+class BotBrainChatAdapter(BasePlatformAdapter):
+    """First-class Hermes Gateway adapter for self-hosted BotBrain Chat instances."""
+
+    splits_long_messages = True
+    serial_receive_loop = True
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, PLATFORM_BBCHAT)
+        merged_extra = dict(getattr(config, "extra", None) or {})
+        if getattr(config, "token", None):
+            merged_extra["token"] = config.token
+        self._base_url, self._token = resolve_bbchat_credentials(merged_extra)
+        self._base_url = self._base_url.rstrip("/")
+
+        self._bot_user_id: str = ""
+        self._bot_handle: str = ""
+        self._bot_display_name: str = ""
+        self._workspace_id: str = ""
+
+        self._session: Any = None
+        self._ws: Any = None
+        self._ws_task: Optional[asyncio.Task] = None
+        self._closing = False
+        self._last_event_seq: Optional[int] = None
+
+        self._dedup = MessageDeduplicator()
+        self._channels_cache: dict[str, dict[str, Any]] = {}
+        self._users_cache: dict[str, dict[str, Any]] = {}
+        self._participated_threads: set[str] = set()
+        self._backfilled_threads: set[str] = set()
+        self._thread_reply_times: dict[str, list[float]] = {}
+
+        self._reply_mode: str = str(
+            _extra_or_secret(self.config.extra, "reply_mode", "BBCHAT_REPLY_MODE", "thread")
+        ).strip().lower()
+
+    # --- HTTP helpers ---
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def _api(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> Any:
+        if not self._session:
+            return None
+        url = f"{self._base_url}{path}"
+        try:
+            async with self._session.request(
+                method, url, headers=self._headers(), json=payload
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    logger.warning("BotBrain Chat %s %s -> HTTP %d: %s", method, path, resp.status, body[:300])
+                    return None
+                if resp.status == 204:
+                    return {"ok": True}
+                return await resp.json()
+        except Exception as exc:
+            logger.warning("BotBrain Chat %s %s failed: %s", method, path, exc)
+            return None
+
+    async def _refresh_caches(self) -> None:
+        channels = await self._api("GET", "/v1/channels?limit=200")
+        if isinstance(channels, list):
+            for ch in channels:
+                cid = ch.get("id")
+                if cid:
+                    self._channels_cache[cid] = ch
+
+        users = await self._api("GET", "/v1/users?limit=200")
+        if isinstance(users, list):
+            for u in users:
+                uid = u.get("id")
+                if uid:
+                    self._users_cache[uid] = u
+
+    async def _get_channel(self, channel_id: str) -> dict[str, Any]:
+        ch = self._channels_cache.get(channel_id)
+        if ch:
+            return ch
+        await self._refresh_caches()
+        return self._channels_cache.get(channel_id, {"id": channel_id, "name": channel_id, "kind": "public"})
+
+    async def _get_user(self, user_id: str) -> dict[str, Any]:
+        u = self._users_cache.get(user_id)
+        if u:
+            return u
+        await self._refresh_caches()
+        return self._users_cache.get(user_id, {"id": user_id, "handle": user_id, "display_name": user_id})
+
+    # --- Required lifecycle overrides ---
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        import aiohttp
+
+        if not self._base_url or not self._token:
+            logger.error("BotBrain Chat: BBCHAT_URL and BBCHAT_TOKEN (or BBCHAT_PROFILE) must be set")
+            return False
+
+        self._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30),
+            trust_env=gateway_trust_env(),
+        )
+        self._closing = False
+
+        whoami = await self._api("GET", "/v1/auth/whoami")
+        if not isinstance(whoami, dict) or not whoami.get("user"):
+            logger.error("BotBrain Chat: authentication failed at %s — check BBCHAT_TOKEN", self._base_url)
+            await self._session.close()
+            self._session = None
+            return False
+
+        user = whoami["user"]
+        self._bot_user_id = str(user.get("id", ""))
+        self._bot_handle = str(user.get("handle", "")).strip()
+        self._bot_display_name = str(user.get("display_name", "")).strip()
+        workspaces = whoami.get("workspaces") or []
+        if workspaces:
+            self._workspace_id = str(workspaces[0].get("id", ""))
+
+        await self._refresh_caches()
+
+        # Seed initial event sequence cursor so reconnects replay cleanly without replaying ancient history
+        if self._last_event_seq is None:
+            boot = await self._api("GET", "/v1/bootstrap")
+            if isinstance(boot, dict) and boot.get("latest_event_seq") is not None:
+                try:
+                    self._last_event_seq = int(boot["latest_event_seq"])
+                except (TypeError, ValueError):
+                    pass
+
+        logger.info(
+            "BotBrain Chat: authenticated as @%s (%s) on %s (seq=%s)",
+            self._bot_handle,
+            self._bot_user_id,
+            self._base_url,
+            self._last_event_seq,
+        )
+        self._ws_task = asyncio.create_task(self._ws_loop())
+        self._mark_connected()
+        self._wire_plugin_handlers(None)
+        return True
+
+    async def disconnect(self) -> None:
+        self._closing = True
+        await cancel_task(self._ws_task)
+        self._ws_task = None
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None
+        self._mark_disconnected()
+        logger.info("BotBrain Chat: disconnected")
+
+    # --- Outbound delivery ---
+
+    def _resolve_thread_root(
+        self, reply_to: Optional[str], metadata: Optional[dict[str, Any]]
+    ) -> Optional[str]:
+        if isinstance(metadata, dict) and metadata.get("thread_id"):
+            return str(metadata["thread_id"])
+        if reply_to:
+            return str(reply_to)
+        return None
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        if not content:
+            return SendResult(success=True)
+
+        thread_root_id = self._resolve_thread_root(reply_to, metadata)
+        result = SendResult(success=True)
+        for chunk in self.truncate_message(content, MAX_MESSAGE_LENGTH):
+            payload: dict[str, Any] = {
+                "body": markdown_to_richtext(chunk),
+                "thread_root_id": thread_root_id,
+                "broadcast_to_channel": False,
+                "client_mutation_id": str(uuid.uuid4()),
+                "attachments": [],
+            }
+            saved = await self._api("POST", f"/v1/channels/{chat_id}/messages", payload)
+            if not isinstance(saved, dict) or not saved.get("id"):
+                return SendResult(success=False, error="Failed to send message to BotBrain Chat")
+            msg_id = str(saved["id"])
+            if thread_root_id:
+                self._participated_threads.add(thread_root_id)
+                now = time.monotonic()
+                recent = [t for t in self._thread_reply_times.get(thread_root_id, []) if now - t < 60.0]
+                recent.append(now)
+                self._thread_reply_times[thread_root_id] = recent
+            else:
+                self._participated_threads.add(msg_id)
+            result = SendResult(success=True, message_id=msg_id)
+        return result
+
+    async def edit_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        content: str,
+        *,
+        finalize: bool = False,
+    ) -> SendResult:
+        payload = {"body": markdown_to_richtext(content)}
+        saved = await self._api("PATCH", f"/v1/messages/{message_id}", payload)
+        if not isinstance(saved, dict) or not saved.get("id"):
+            return SendResult(success=False, error="Failed to edit BotBrain Chat message")
+        return SendResult(success=True, message_id=str(saved["id"]))
+
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        if self._ws is None or self._ws.closed:
+            return
+        thread_root_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
+        try:
+            await self._ws.send_json({
+                "type": "typing",
+                "channel_id": chat_id,
+                "thread_root_id": thread_root_id,
+            })
+        except Exception:
+            pass
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        ch = await self._get_channel(chat_id)
+        return {
+            "name": ch.get("name") or chat_id,
+            "type": _CHANNEL_KIND_TO_CHAT_TYPE.get(str(ch.get("kind", "public")), "channel"),
+            "chat_id": chat_id,
+        }
+
+    async def _send_local_attachment(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str],
+        reply_to: Optional[str],
+        file_name: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        p = Path(file_path)
+        if not p.is_file():
+            return SendResult(success=False, error=f"File not found: {file_path}")
+        raw = p.read_bytes()
+        fname = file_name or p.name
+        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        data_url = None
+        if mime.startswith("image/") and len(raw) <= 2_500_000:
+            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        preview_text = None
+        if mime.startswith("text/") or mime == "application/json":
+            preview_text = raw[:2048].decode("utf-8", errors="replace")
+
+        thread_root_id = self._resolve_thread_root(reply_to, metadata)
+        payload = {
+            "body": markdown_to_richtext(caption or f"Attached `{fname}`"),
+            "thread_root_id": thread_root_id,
+            "broadcast_to_channel": False,
+            "client_mutation_id": str(uuid.uuid4()),
+            "attachments": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "filename": fname,
+                    "mime_type": mime,
+                    "size_bytes": len(raw),
+                    "preview_text": preview_text,
+                    "data_url": data_url,
+                    "is_pinned": False,
+                }
+            ],
+        }
+        saved = await self._api("POST", f"/v1/channels/{chat_id}/messages", payload)
+        if not isinstance(saved, dict) or not saved.get("id"):
+            return SendResult(success=False, error="Failed to send attachment")
+        return SendResult(success=True, message_id=str(saved["id"]))
+
+    async def send_image_file(
+        self, chat_id: str, image_path: str, caption: Optional[str] = None,
+        reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> SendResult:
+        return await self._send_local_attachment(chat_id, image_path, caption, reply_to, metadata=metadata)
+
+    async def send_document(
+        self, chat_id: str, file_path: str, caption: Optional[str] = None,
+        file_name: Optional[str] = None, reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None, **kwargs: Any,
+    ) -> SendResult:
+        return await self._send_local_attachment(chat_id, file_path, caption, reply_to, file_name, metadata)
+
+    # --- Real-time WebSocket loop ---
+
+    def _build_ws_url(self) -> str:
+        ws_base = re.sub(r"^http", "ws", self._base_url)
+        url = f"{ws_base}/ws?token={_quote(self._token, safe='')}"
+        if self._last_event_seq is not None:
+            url += f"&after_seq={self._last_event_seq}"
+        return url
+
+    async def _ws_loop(self) -> None:
+        import aiohttp
+
+        delay = _RECONNECT_BASE_DELAY
+        while not self._closing:
+            try:
+                await self._ws_connect_and_listen()
+                delay = _RECONNECT_BASE_DELAY
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                if self._closing:
+                    return
+                if isinstance(exc, aiohttp.WSServerHandshakeError) and exc.status in {401, 403}:
+                    logger.error("BotBrain Chat WS auth rejected (HTTP %d) — stopping reconnect", exc.status)
+                    self._set_fatal_error(
+                        "bbchat_auth_error",
+                        f"BotBrain Chat WebSocket authentication rejected (HTTP {exc.status}). Check BBCHAT_TOKEN.",
+                        retryable=False,
+                    )
+                    await self._notify_fatal_error()
+                    return
+                logger.warning("BotBrain Chat WS disconnected (%s) — reconnecting in %.1fs", exc, delay)
+            if self._closing:
+                return
+            await asyncio.sleep(delay + delay * _RECONNECT_JITTER * random.random())
+            delay = min(delay * 2, _RECONNECT_MAX_DELAY)
+
+    async def _ws_connect_and_listen(self) -> None:
+        ws_url = self._build_ws_url()
+        safe_log = ws_url.split("?")[0]
+        logger.info("BotBrain Chat: connecting WS %s (after_seq=%s)", safe_log, self._last_event_seq)
+        self._ws = await self._session.ws_connect(ws_url, heartbeat=30.0)
+        logger.info("BotBrain Chat: WebSocket live for @%s", self._bot_handle)
+
+        async for raw_msg in self._ws:
+            if self._closing:
+                return
+            if raw_msg.type in {raw_msg.type.TEXT, raw_msg.type.BINARY}:
+                try:
+                    frame = json.loads(raw_msg.data)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                await self._handle_ws_frame(frame)
+            elif raw_msg.type in {raw_msg.type.ERROR, raw_msg.type.CLOSE, raw_msg.type.CLOSING, raw_msg.type.CLOSED}:
+                break
+
+    def _mentions_me(self, plain_text: str, body: Any) -> bool:
+        if self._bot_handle:
+            pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(self._bot_handle)}(?:[^A-Za-z0-9_]|$)"
+            if re.search(pat, plain_text, flags=re.IGNORECASE):
+                return True
+        if self._bot_user_id and body is not None:
+            try:
+                if f'"user_id":"{self._bot_user_id}"' in json.dumps(body, separators=(",", ":")):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _strip_my_mention(self, text: str) -> str:
+        if not self._bot_handle:
+            return text.strip()
+        cleaned = re.sub(
+            rf"(?:^|(?<=\s))@{re.escape(self._bot_handle)}\b[:,]?\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        return cleaned or text.strip()
+
+    async def _fetch_thread_context_prefix(self, root_id: str, current_msg_id: str) -> str:
+        """Fetch prior messages in a thread on cold-start wake so Hermes has full context."""
+        if root_id in self._backfilled_threads:
+            return ""
+        self._backfilled_threads.add(root_id)
+
+        limit = int(_extra_or_secret(self.config.extra, "thread_backfill_limit", "BBCHAT_THREAD_BACKFILL_LIMIT", 20))
+        if limit <= 0:
+            return ""
+
+        data = await self._api("GET", f"/v1/messages/{root_id}?include_thread=true")
+        if not isinstance(data, dict):
+            return ""
+        root_msg = data.get("message")
+        replies = data.get("replies") or []
+        prior: list[dict[str, Any]] = []
+        if isinstance(root_msg, dict) and root_msg.get("id") != current_msg_id:
+            prior.append(root_msg)
+        for rep in replies:
+            if isinstance(rep, dict) and rep.get("id") != current_msg_id:
+                prior.append(rep)
+        if not prior:
+            return ""
+
+        lines = ["[Thread context — prior messages in this thread:]"]
+        for m in prior[-limit:]:
+            author = await self._get_user(str(m.get("author_id", "")))
+            who = author.get("display_name") or author.get("handle") or "Member"
+            handle = author.get("handle") or ""
+            body_txt = (m.get("plain_text") or "").strip()
+            lines.append(f"- {who} (@{handle}): {body_txt}")
+        lines.append("[Latest message:]")
+        return "\n".join(lines) + "\n"
+
+    async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
+        if frame.get("type") != "event":
+            return
+        seq = frame.get("seq")
+        if isinstance(seq, int) and seq > 0:
+            self._last_event_seq = max(self._last_event_seq or 0, seq)
+
+        event_type = frame.get("event_type")
+        payload = frame.get("payload") or {}
+
+        if event_type == "channel_upserted" and isinstance(payload.get("channel"), dict):
+            ch = payload["channel"]
+            if ch.get("id"):
+                self._channels_cache[ch["id"]] = ch
+            return
+        if event_type == "user_updated" and isinstance(payload.get("user"), dict):
+            u = payload["user"]
+            if u.get("id"):
+                self._users_cache[u["id"]] = u
+            return
+        if event_type != "message_created":
+            return
+
+        msg = payload.get("message")
+        if not isinstance(msg, dict):
+            return
+
+        msg_id = str(msg.get("id", ""))
+        author_id = str(msg.get("author_id", ""))
+        channel_id = str(msg.get("channel_id", ""))
+        if not msg_id or not channel_id:
+            return
+
+        # Ignore our own messages and duplicates
+        if author_id == self._bot_user_id or self._dedup.is_duplicate(msg_id):
+            return
+
+        ch = await self._get_channel(channel_id)
+        ch_kind = str(ch.get("kind", "public"))
+        ch_name = str(ch.get("name", channel_id))
+        is_dm = ch_kind in {"direct", "group_direct"}
+        plain_text = str(msg.get("plain_text", "") or "").strip()
+        thread_root_id = msg.get("thread_root_id")
+
+        # Channel whitelist check (matches by UUID or channel name)
+        allowed_channels = _csv_set(
+            _extra_or_secret(self.config.extra, "allowed_channels", "BBCHAT_ALLOWED_CHANNELS", "", blank_is_unset=False)
+        )
+        if allowed_channels and not is_dm:
+            if channel_id.lower() not in allowed_channels and ch_name.lower() not in allowed_channels:
+                return
+
+        has_mention = self._mentions_me(plain_text, msg.get("body"))
+        auto_join_threads = _truthy(
+            _extra_or_secret(self.config.extra, "auto_join_threads", "BBCHAT_AUTO_JOIN_THREADS", "true"),
+            default=True,
+        )
+        in_participated_thread = bool(
+            auto_join_threads and thread_root_id and str(thread_root_id) in self._participated_threads
+        )
+        # Safety cap: prevent runaway agent-to-agent ping-pong in shared threads
+        if in_participated_thread and not has_mention and thread_root_id:
+            now = time.monotonic()
+            recent = [t for t in self._thread_reply_times.get(str(thread_root_id), []) if now - t < 60.0]
+            self._thread_reply_times[str(thread_root_id)] = recent
+            if len(recent) >= 6:
+                logger.info(
+                    "BotBrain Chat: throttling unmentioned auto-wake in thread %s (%d replies in 60s)",
+                    thread_root_id,
+                    len(recent),
+                )
+                return
+
+        # Channel gating (DMs always wake; channels wake on @mention, participated thread, or free-response)
+        if not is_dm:
+            require_mention = _truthy(
+                _extra_or_secret(self.config.extra, "require_mention", "BBCHAT_REQUIRE_MENTION", "true"),
+                default=True,
+            )
+            free_channels = _csv_set(
+                _extra_or_secret(
+                    self.config.extra, "free_response_channels", "BBCHAT_FREE_RESPONSE_CHANNELS", "", blank_is_unset=False
+                )
+            )
+            is_free = channel_id.lower() in free_channels or ch_name.lower() in free_channels
+            if require_mention and not is_free and not has_mention and not in_participated_thread:
+                return
+
+        clean_text = self._strip_my_mention(plain_text) if has_mention else plain_text
+        if not clean_text:
+            return
+
+        # Determine thread_id for Hermes session isolation & reply routing
+        effective_thread_id: Optional[str] = str(thread_root_id) if thread_root_id else None
+        if not effective_thread_id and not is_dm and self._reply_mode == "thread":
+            effective_thread_id = msg_id
+
+        # Mid-thread cold-start context backfill
+        if thread_root_id:
+            prefix = await self._fetch_thread_context_prefix(str(thread_root_id), msg_id)
+            if prefix:
+                clean_text = prefix + clean_text
+            self._participated_threads.add(str(thread_root_id))
+        elif effective_thread_id:
+            self._participated_threads.add(effective_thread_id)
+
+        author = await self._get_user(author_id)
+        author_handle = str(author.get("handle") or author_id)
+        chat_type = _CHANNEL_KIND_TO_CHAT_TYPE.get(ch_kind, "channel")
+
+        source = self.build_source(
+            chat_id=channel_id,
+            chat_name=ch_name,
+            chat_type=chat_type,
+            user_id=author_id,
+            user_name=author_handle,
+            thread_id=effective_thread_id,
+            message_id=msg_id,
+            is_bot=False,
+        )
+
+        msg_type = MessageType.COMMAND if clean_text.startswith("/") else MessageType.TEXT
+        event = MessageEvent(
+            text=clean_text,
+            message_type=msg_type,
+            source=source,
+            raw_message=msg,
+            message_id=msg_id,
+        )
+        await self.handle_message(event)
+
+
+# --- Standalone out-of-process sender (for cron & send_message outside gateway) ---
+
+async def _standalone_send(
+    pconfig: Any,
+    chat_id: str,
+    message: str,
+    *,
+    thread_id: Optional[str] = None,
+    media_files: Optional[list[Any]] = None,
+    force_document: bool = False,
+) -> dict[str, Any]:
+    try:
+        import aiohttp
+    except ImportError:
+        return send_error("aiohttp not installed. Run: pip install aiohttp")
+
+    extra = dict(getattr(pconfig, "extra", None) or {})
+    if getattr(pconfig, "token", None):
+        extra["token"] = pconfig.token
+    base_url, token = resolve_bbchat_credentials(extra)
+    if not base_url or not token:
+        return send_error("BotBrain Chat standalone send: BBCHAT_URL and BBCHAT_TOKEN must be set")
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            target_id = chat_id.strip().lstrip("#")
+            if not (len(target_id) == 36 and target_id.count("-") == 4):
+                async with session.get(
+                    f"{base_url}/v1/channels?q={_quote(target_id, safe='')}&limit=25",
+                    headers=headers,
+                ) as ch_resp:
+                    if ch_resp.status == 200:
+                        chans = await ch_resp.json()
+                        for ch in chans:
+                            if str(ch.get("name", "")).lower() == target_id.lower():
+                                target_id = str(ch["id"])
+                                break
+            payload = {
+                "body": markdown_to_richtext(message),
+                "thread_root_id": thread_id,
+                "broadcast_to_channel": False,
+                "client_mutation_id": str(uuid.uuid4()),
+                "attachments": [],
+            }
+            async with session.post(
+                f"{base_url}/v1/channels/{target_id}/messages",
+                headers=headers,
+                json=payload,
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    return send_error(f"BotBrain Chat API error ({resp.status}): {body[:300]}")
+                data = await resp.json()
+            return {"success": True, "platform": "bbchat", "chat_id": target_id, "message_id": data.get("id")}
+    except Exception as exc:
+        return send_error(f"BotBrain Chat send failed: {exc}")
+
+
+# --- Interactive setup wizard ---
+
+def interactive_setup() -> None:
+    from hermes_cli.cli_output import print_header, print_info, print_success, prompt
+    from hermes_cli.config import save_env_value
+
+    print_header("BotBrain Chat")
+    print_info("Connect Hermes natively to any self-hosted BotBrain Chat server using a Personal Access Token (bbpat_...).")
+    url = prompt("BotBrain Chat server URL (e.g. http://localhost:8080 or https://chat.example.com)")
+    if url:
+        save_env_value("BBCHAT_URL", url.rstrip("/"))
+    token = prompt("Personal Access Token (bbpat_...)", password=True)
+    if not token:
+        return
+    save_env_value("BBCHAT_TOKEN", token.strip())
+    allow_all = prompt("Allow all workspace members to message this agent? (true/false) [true]") or "true"
+    save_env_value("BBCHAT_ALLOW_ALL_USERS", allow_all.strip().lower())
+    reply_mode = prompt("Channel reply mode: thread or off [thread]") or "thread"
+    save_env_value("BBCHAT_REPLY_MODE", reply_mode.strip().lower())
+    print_success("BotBrain Chat configured! Restart the gateway with: hermes gateway restart")
+
+
+# --- Env & YAML config bridges ---
+
+_ENV_SPEC = (
+    ("BBCHAT_URL", "url", str),
+    ("BBCHAT_TOKEN", "token", str),
+    ("BBCHAT_PROFILE", "profile", str),
+    ("BBCHAT_CONFIG_PATH", "config_path", str),
+    ("BBCHAT_REPLY_MODE", "reply_mode", str),
+    ("BBCHAT_REQUIRE_MENTION", "require_mention", str),
+    ("BBCHAT_AUTO_JOIN_THREADS", "auto_join_threads", str),
+    ("BBCHAT_FREE_RESPONSE_CHANNELS", "free_response_channels", str),
+    ("BBCHAT_ALLOWED_CHANNELS", "allowed_channels", str),
+    ("BBCHAT_THREAD_BACKFILL_LIMIT", "thread_backfill_limit", str),
+)
+
+_YAML_BRIDGE = (
+    ("url", "BBCHAT_URL", "str"),
+    ("token", "BBCHAT_TOKEN", "str"),
+    ("profile", "BBCHAT_PROFILE", "str"),
+    ("reply_mode", "BBCHAT_REPLY_MODE", "lower"),
+    ("require_mention", "BBCHAT_REQUIRE_MENTION", "lower"),
+    ("auto_join_threads", "BBCHAT_AUTO_JOIN_THREADS", "lower"),
+    ("free_response_channels", "BBCHAT_FREE_RESPONSE_CHANNELS", "csv"),
+    ("allowed_channels", "BBCHAT_ALLOWED_CHANNELS", "csv"),
+)
+
+
+def _env_enablement() -> Optional[dict[str, Any]]:
+    extra = _seed_extra_from_env(_ENV_SPEC, home_env="BBCHAT_HOME_CHANNEL")
+    if extra:
+        return extra
+    # Also support ~/.config/bbchat/config.json profile-only configs
+    url, token = resolve_bbchat_credentials()
+    if url and token:
+        return {"url": url, "token": token}
+    return None
+
+
+def _apply_yaml_config(yaml_cfg: dict, bbchat_cfg: dict) -> Optional[dict]:
+    return _apply_yaml_bridge(bbchat_cfg, _YAML_BRIDGE)
+
+
+_PLATFORM_HINT = (
+    "You are communicating natively inside a BotBrain Chat workspace (Slack-parity self-hosted chat). "
+    "Use clean Markdown/Slack formatting (*bold*, _italic_, `inline code`, fenced ```code blocks```, > blockquotes, and lists). "
+    "You are a first-class workspace member with your own handle and threads. "
+    "Use bbchat_search_messages, bbchat_get_thread, bbchat_read_channel, bbchat_list_channels, and bbchat_list_users "
+    "whenever you need associated messages or context from other channels or threads."
+)
+
+
+def register(ctx: Any) -> None:
+    """Plugin entry point called by the Hermes plugin loader."""
+    from . import gateway_env
+
+    ctx.register_platform(
+        name="bbchat",
+        label="BotBrain Chat",
+        adapter_factory=BotBrainChatAdapter,
+        dashboard_description="Connect Hermes natively to self-hosted BotBrain Chat workspaces over real-time WebSocket + REST.",
+        docs_url="https://github.com/FredLackeySandbox/bbchat-hermes-plugin",
+        dashboard_env_vars=("BBCHAT_URL", "BBCHAT_TOKEN", "BBCHAT_ALLOWED_USERS"),
+        check_fn=check_bbchat_requirements,
+        validate_config=validate_bbchat_config,
+        is_connected=_is_connected,
+        required_env=["BBCHAT_URL", "BBCHAT_TOKEN"],
+        install_hint="pip install aiohttp",
+        setup_fn=interactive_setup,
+        env_enablement_fn=_env_enablement,
+        apply_yaml_config_fn=_apply_yaml_config,
+        cron_deliver_env_var="BBCHAT_HOME_CHANNEL",
+        standalone_sender_fn=_standalone_send,
+        max_message_length=MAX_MESSAGE_LENGTH,
+        emoji="🧠",
+        allow_update_command=True,
+        platform_hint=_PLATFORM_HINT,
+        display_tier="medium",
+        env_overrides=gateway_env.ENV_OVERRIDES,
+        env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS,
+        **gateway_env.AUTHZ,
+    )
+    register_bbchat_tools(ctx)

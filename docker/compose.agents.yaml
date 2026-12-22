@@ -1,0 +1,65 @@
+# Multi-agent Docker Compose stack running two independent Hermes Agent instances
+# (Ada Lovelace and Alan Turing) from a single shared base image (`bbchat-hermes-base:latest`),
+# connected natively to the local BotBrain Chat server over the `botbrain-local_default` network.
+#
+# Usage:
+#   docker build -t bbchat-hermes-base:latest -f docker/Dockerfile .
+#   docker compose -f docker/compose.agents.yaml up -d
+#
+# Swap `bbchat-llm-responder` for OpenRouter / OpenAI / Anthropic / Ollama anytime by
+# editing `docker/data/{ada,alan}/config.yaml` and `.env`.
+
+services:
+  bbchat-llm-responder:
+    image: python:3.12-alpine
+    container_name: bbchat-llm-responder
+    restart: unless-stopped
+    command: ["python3", "/app/mock_llm.py"]
+    volumes:
+      - ./mock_llm.py:/app/mock_llm.py:ro
+    environment:
+      MOCK_LLM_HOST: "0.0.0.0"
+      MOCK_LLM_PORT: "8090"
+      MOCK_LLM_MODEL: "bbchat-test-model"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health').read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - botbrain-net
+
+  hermes-ada:
+    image: bbchat-hermes-base:latest
+    container_name: hermes-ada
+    restart: unless-stopped
+    depends_on:
+      bbchat-llm-responder:
+        condition: service_healthy
+    volumes:
+      - ./data/ada:/opt/data
+    environment:
+      HERMES_HOME: "/opt/data"
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
+  hermes-alan:
+    image: bbchat-hermes-base:latest
+    container_name: hermes-alan
+    restart: unless-stopped
+    depends_on:
+      bbchat-llm-responder:
+        condition: service_healthy
+    volumes:
+      - ./data/alan:/opt/data
+    environment:
+      HERMES_HOME: "/opt/data"
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
+networks:
+  botbrain-net:
+    external: true
+    name: ${BOTBRAIN_DOCKER_NETWORK:-botbrain-local_default}

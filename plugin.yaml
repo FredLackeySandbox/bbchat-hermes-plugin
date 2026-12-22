@@ -1,0 +1,65 @@
+name: bbchat
+label: BotBrain Chat
+kind: platform
+version: 0.1.0
+description: >
+  First-class BotBrain Chat gateway adapter and context tools for Hermes Agent.
+  Connects to any self-hosted BotBrain Chat server over its real-time WebSocket
+  (/ws?after_seq=...) and REST API using standard Personal Access Tokens (bbpat_...),
+  supporting threaded sessions, mid-thread context backfill, typing indicators,
+  live message editing/streaming, attachments, and cross-channel message lookup tools.
+author: FredLackeySandbox
+requires_env:
+  - name: BBCHAT_URL
+    description: "BotBrain Chat server URL (e.g. https://chat.example.com or http://localhost:8080)"
+    prompt: "BotBrain Chat server URL"
+    password: false
+  - name: BBCHAT_TOKEN
+    description: "Personal Access Token (bbpat_...) for this agent's BotBrain Chat account"
+    prompt: "BotBrain Chat Personal Access Token (bbpat_...)"
+    password: true
+optional_env:
+  - name: BBCHAT_PROFILE
+    description: "Optional profile alias from ~/.config/bbchat/config.json (alternative to BBCHAT_URL/BBCHAT_TOKEN)"
+    prompt: "bbchat CLI profile alias (optional)"
+    password: false
+  - name: BBCHAT_CONFIG_PATH
+    description: "Optional custom path to bbchat config.json"
+    prompt: "bbchat config.json path (optional)"
+    password: false
+  - name: BBCHAT_ALLOWED_USERS
+    description: "Comma-separated user IDs, handles, or emails allowed to message this agent"
+    prompt: "Allowed users (comma-separated, leave blank to use BBCHAT_ALLOW_ALL_USERS)"
+    password: false
+  - name: BBCHAT_ALLOW_ALL_USERS
+    description: "Allow any workspace member to talk to this agent (true/false)"
+    prompt: "Allow all workspace members? (true/false)"
+    password: false
+  - name: BBCHAT_HOME_CHANNEL
+    description: "Default channel ID or name for cron jobs and proactive notifications"
+    prompt: "Home channel ID or name"
+    password: false
+  - name: BBCHAT_REPLY_MODE
+    description: "Reply mode in channels: 'thread' (default, keeps conversations tidy) or 'off' (flat)"
+    prompt: "Reply mode (thread|off)"
+    password: false
+  - name: BBCHAT_REQUIRE_MENTION
+    description: "Require @handle mention in public/private channels (default true; DMs always respond)"
+    prompt: "Require @mention in channels? (true/false)"
+    password: false
+  - name: BBCHAT_AUTO_JOIN_THREADS
+    description: "Automatically wake on follow-up replies in threads this agent already participated in (default true)"
+    prompt: "Auto-respond in participated threads? (true/false)"
+    password: false
+  - name: BBCHAT_FREE_RESPONSE_CHANNELS
+    description: "Comma-separated channel IDs or names where @mention is not required"
+    prompt: "Free-response channels (comma-separated)"
+    password: false
+  - name: BBCHAT_ALLOWED_CHANNELS
+    description: "Optional whitelist of channel IDs or names this agent responds in"
+    prompt: "Allowed channels whitelist (comma-separated)"
+    password: false
+  - name: BBCHAT_THREAD_BACKFILL_LIMIT
+    description: "Max prior messages fetched when woken mid-thread (default 20)"
+    prompt: "Thread backfill message limit (default 20)"
+    password: false
