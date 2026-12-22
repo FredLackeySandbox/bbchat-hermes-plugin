@@ -582,33 +582,12 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             found.append(f"@{h}")
         return found
 
-    @staticmethod
-    def _mentions_member_by_name(plain_text: str, user: dict[str, Any]) -> bool:
-        if not plain_text or not user:
-            return False
-        candidates: list[str] = []
-        display = str(user.get("display_name") or "").strip()
-        if len(display) >= 3:
-            candidates.append(display)
-        first = display.split()[0] if display else ""
-        if len(first) >= 3 and first.lower() != display.lower():
-            candidates.append(first)
-        handle = str(user.get("handle") or "").strip()
-        if len(handle) >= 3 and not any(c.lower() == handle.lower() for c in candidates):
-            candidates.append(handle)
-        for name in candidates:
-            if re.search(rf"(?:^|[^A-Za-z0-9_]){re.escape(name)}(?:[^A-Za-z0-9_]|$)", plain_text, flags=re.IGNORECASE):
-                return True
-        return False
-
     async def _build_room_context_header(
         self,
         ch: dict[str, Any],
         author: dict[str, Any],
-        plain_text: str,
         msg_id: str,
-        has_mention: bool,
-        other_mentions: list[str],
+        explicit_mentions: list[str],
         thread_root_id: Optional[str],
     ) -> str:
         ch_kind = str(ch.get("kind", "public"))
@@ -620,41 +599,32 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             "private": f"private_channel (#{ch_name})",
         }.get(ch_kind, ch_kind)
 
-        member_handles: list[str] = []
-        addressed_others: list[str] = list(other_mentions)
-        seen_others = {x.lower() for x in addressed_others}
-        author_id_str = str(author.get("id") or "")
-        named_me = has_mention
-
+        member_labels: list[str] = []
         for uid in (ch.get("member_ids") or [])[:12]:
-            uid_str = str(uid)
-            u = await self._get_user(uid_str)
+            u = await self._get_user(str(uid))
+            dn = u.get("display_name")
             h = u.get("handle")
-            if h:
-                member_handles.append(f"@{h}")
-            if not u or uid_str == author_id_str:
-                continue
-            if uid_str == self._bot_user_id:
-                if not named_me and self._mentions_member_by_name(plain_text, u):
-                    named_me = True
-            elif self._mentions_member_by_name(plain_text, u):
-                tag = f"{u.get('display_name') or h} (@{h})" if h else str(u.get("display_name") or uid_str)
-                if tag.lower() not in seen_others:
-                    seen_others.add(tag.lower())
-                    addressed_others.append(tag)
-        members_str = ", ".join(member_handles) if member_handles else "unknown"
+            if dn and h:
+                member_labels.append(f"{dn} (@{h})")
+            elif h:
+                member_labels.append(f"@{h}")
+        members_str = ", ".join(member_labels) if member_labels else "unknown"
 
         sender_name = author.get("display_name") or author.get("handle") or "Member"
         sender_handle = author.get("handle") or ""
         sender_str = f"{sender_name} (@{sender_handle})" if sender_handle else sender_name
-        others_str = ", ".join(addressed_others) if addressed_others else "none"
         scope_str = f"thread (root={thread_root_id})" if thread_root_id else "top-level"
-        my_tag = f"@{self._bot_handle}" if self._bot_handle else "me"
+        if self._bot_display_name and self._bot_handle:
+            my_tag = f"{self._bot_display_name} (@{self._bot_handle})"
+        elif self._bot_handle:
+            my_tag = f"@{self._bot_handle}"
+        else:
+            my_tag = "me"
+        mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
 
         return (
             f"[bbchat context: you={my_tag} | room={room_label} | members={members_str} | "
-            f"sender={sender_str} | message_id={msg_id} | mentioned_me={'yes' if has_mention else 'no'} | "
-            f"named_me={'yes' if named_me else 'no'} | addressed_others={others_str} | scope={scope_str}]\n"
+            f"sender={sender_str} | message_id={msg_id}{mentions_part} | scope={scope_str}]\n"
         )
 
     async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
@@ -805,8 +775,12 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         # Add compact situational awareness header for Group DMs, channels, and threads
         # (skip slash commands so Hermes command parsing works natively)
         if not clean_text.startswith("/") and not is_direct_1on1:
+            explicit_mentions: list[str] = []
+            if has_mention and self._bot_handle:
+                explicit_mentions.append(f"@{self._bot_handle}")
+            explicit_mentions.extend(other_mentions)
             header = await self._build_room_context_header(
-                ch, author, plain_text, msg_id, has_mention, other_mentions, str(thread_root_id) if thread_root_id else None
+                ch, author, msg_id, explicit_mentions, str(thread_root_id) if thread_root_id else None
             )
             clean_text = header + clean_text
 
@@ -969,12 +943,12 @@ _PLATFORM_HINT = (
     "You are communicating natively as a first-class teammate inside a BotBrain Chat workspace (Slack-parity self-hosted chat). "
     "Use clean Markdown/Slack formatting (*bold*, _italic_, `inline code`, fenced ```code blocks```, > blockquotes, and lists). "
     "CRITICAL SOCIAL ETIQUETTE (see skill `bbchat-hermes-skill`): In Group DMs, channels, and threads, every inbound message includes a "
-    "`[bbchat context: ...]` header showing the room, members, sender, message_id, `mentioned_me`, `named_me`, and `addressed_others`. "
-    "When replying to a human's group greeting or open prompt, address ONLY the sender — never ask follow-up small-talk questions to other teammates/agents in the room. "
-    "You do NOT need to reply to every message. If `mentioned_me=no` and `named_me=no` and `addressed_others` is non-empty, or another teammate/agent is greeting or answering the user, "
-    "or it is a closing acknowledgment ('thanks', 'sounds good', '👍', 'I'll pause here'), or the user asks you to stop/pause, respond with ONLY the exact "
+    "`[bbchat context: ...]` header listing you, the room, members, sender, and message_id. "
+    "Judge organically whether the message applies to you: reply warmly and concisely (addressed to the sender) when spoken to directly or when a message is addressed openly to the group/room (no @mention or name required). "
+    "Do NOT ask follow-up small-talk questions to other teammates/agents in the room. "
+    "If a message is directed at someone else, is another teammate/agent greeting or answering the user, "
+    "is a closing acknowledgment ('thanks', 'sounds good', '👍', 'I'll pause here'), or the user asks you to stop/pause, respond with ONLY the exact "
     "sentinel `[[NO_REPLY]]` (never write prose like 'No reply needed' or 'Stopped' in a shared room—posting prose wakes other agents!). "
-    "Never trade polite small-talk questions back and forth with another agent. "
     "For lightweight acknowledgments in shared rooms, you may call `bbchat_react(message_id, '👍')` and then output `[[NO_REPLY]]`. "
     "Use `bbchat_search_messages`, `bbchat_get_thread`, `bbchat_read_channel`, `bbchat_list_channels`, `bbchat_list_users`, and `bbchat_react` "
     "whenever helpful."
