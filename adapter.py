@@ -365,6 +365,9 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         *,
         finalize: bool = False,
     ) -> SendResult:
+        if not content or is_silent_no_reply(content):
+            await self._api("DELETE", f"/v1/messages/{message_id}")
+            return SendResult(success=True)
         payload = {"body": markdown_to_richtext(content)}
         saved = await self._api("PATCH", f"/v1/messages/{message_id}", payload)
         if not isinstance(saved, dict) or not saved.get("id"):
