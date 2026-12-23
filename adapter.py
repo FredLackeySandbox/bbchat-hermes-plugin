@@ -222,6 +222,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._users_cache: dict[str, dict[str, Any]] = {}
         self._participated_threads: set[str] = set()
         self._backfilled_threads: set[str] = set()
+        self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
 
         self._reply_mode: str = str(
@@ -647,42 +648,61 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         explicit_mentions: list[str],
         thread_root_id: Optional[str],
     ) -> str:
+        ch_id = str(ch.get("id", ""))
         ch_kind = str(ch.get("kind", "public"))
-        ch_name = str(ch.get("name", ""))
-        room_label = {
-            "direct": "dm",
-            "group_direct": f'group_dm ("{ch_name}")',
-            "public": f"channel (#{ch_name})",
-            "private": f"private_channel (#{ch_name})",
-        }.get(ch_kind, ch_kind)
+        ch_name = str(ch.get("name", "")).lstrip("#").strip()
+        if ch_kind == "direct":
+            room_label = f"dm id={ch_id}" if ch_id else "dm"
+        elif ch_kind == "group_direct":
+            room_label = f"group_dm id={ch_id}" if ch_id else "group_dm"
+        elif ch_kind == "private":
+            base = f"private:#{ch_name}" if ch_name else "private"
+            room_label = f"{base} id={ch_id}" if ch_id else base
+        else:
+            base = f"#{ch_name}" if ch_name else ch_kind
+            room_label = f"{base} id={ch_id}" if ch_id else base
 
-        member_labels: list[str] = []
-        for uid in (ch.get("member_ids") or [])[:12]:
-            u = await self._get_user(str(uid))
-            dn = u.get("display_name")
-            h = u.get("handle")
-            if dn and h:
-                member_labels.append(f"{dn} (@{h})")
-            elif h:
-                member_labels.append(f"@{h}")
-        members_str = ", ".join(member_labels) if member_labels else "unknown"
+        member_ids = ch.get("member_ids") or []
+        if len(member_ids) > 20:
+            members_str = f"{len(member_ids)} members"
+        else:
+            member_labels: list[str] = []
+            for uid in member_ids:
+                u = await self._get_user(str(uid))
+                dn = u.get("display_name")
+                h = u.get("handle")
+                if dn and h:
+                    member_labels.append(f"{dn} (@{h})")
+                elif h:
+                    member_labels.append(f"@{h}")
+            members_str = ", ".join(sorted(set(member_labels))) if member_labels else "unknown"
 
         sender_name = author.get("display_name") or author.get("handle") or "Member"
         sender_handle = author.get("handle") or ""
         sender_str = f"{sender_name} (@{sender_handle})" if sender_handle else sender_name
-        scope_str = f"thread (root={thread_root_id})" if thread_root_id else "top-level"
         if self._bot_display_name and self._bot_handle:
             my_tag = f"{self._bot_display_name} (@{self._bot_handle})"
         elif self._bot_handle:
             my_tag = f"@{self._bot_handle}"
         else:
             my_tag = "me"
-        mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
 
-        return (
-            f"[bbchat context: you={my_tag} | room={room_label} | members={members_str} | "
-            f"sender={sender_str} | message_id={msg_id}{mentions_part} | scope={scope_str}]\n"
-        )
+        session_key = f"{ch_id}:thread:{thread_root_id}" if thread_root_id else ch_id
+        prev_sig = self._initialized_sessions.get(session_key)
+        self._initialized_sessions[session_key] = members_str
+
+        lines: list[str] = []
+        if prev_sig is None:
+            thread_part = f" | thread={thread_root_id}" if thread_root_id else ""
+            lines.append(
+                f"[bbchat session: you={my_tag} | room={room_label} | members={members_str}{thread_part}]"
+            )
+        elif prev_sig != members_str:
+            lines.append(f"[bbchat members: {members_str}]")
+
+        mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
+        lines.append(f"[msg={msg_id}{mentions_part}]")
+        return "\n".join(lines) + f"\n{sender_str}: "
 
     async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
         if frame.get("type") != "event":
@@ -999,8 +1019,8 @@ def _apply_yaml_config(yaml_cfg: dict, bbchat_cfg: dict) -> Optional[dict]:
 _PLATFORM_HINT = (
     "You are communicating natively as a first-class teammate inside a BotBrain Chat workspace (Slack-parity self-hosted chat). "
     "Use clean Markdown/Slack formatting (*bold*, _italic_, `inline code`, fenced ```code blocks```, > blockquotes, and lists). "
-    "CRITICAL SOCIAL ETIQUETTE (see skill `bbchat-hermes-skill`): In Group DMs, channels, and threads, every inbound message includes a "
-    "`[bbchat context: ...]` header listing you, the room, members, sender, and message_id. "
+    "CRITICAL SOCIAL ETIQUETTE (see skill `bbchat-hermes-skill`): In Group DMs, channels, and threads, the first turn opens with a "
+    "`[bbchat session: you=... | room=... id=... | members=...]` header, and every turn includes `[msg=<id>]` plus `Sender (@handle): message`. "
     "Judge organically whether the message applies to you: reply warmly and concisely (addressed to the sender) when spoken to directly or when a message is addressed openly to the group/room (no @mention or name required). "
     "Speak ONLY for yourself: never speak on behalf of or summarize another teammate, never 'pass the mic' to another teammate in the room (e.g. never end with 'Alan?' or 'Grace, what about you?'), and do NOT ask follow-up small-talk questions to other teammates/agents in the room. "
     "If a message is directed at someone else, is another teammate/agent greeting or answering the user, "
