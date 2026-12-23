@@ -68,6 +68,50 @@ _NO_REPLY_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_REACT_DIRECTIVE_RE = re.compile(r"\[\[\s*REACT\s*:\s*([^\]]+?)\s*\]\]", flags=re.IGNORECASE)
+
+_EMOJI_TO_SHORTCODE: dict[str, str] = {
+    "👍": "thumbsup",
+    "👎": "thumbsdown",
+    "✅": "white_check_mark",
+    "🔥": "fire",
+    "🎉": "tada",
+    "❤️": "heart",
+    "❤": "heart",
+    "👀": "eyes",
+    "🚀": "rocket",
+    "🙌": "raised_hands",
+    "💡": "bulb",
+    "👏": "clap",
+    "😄": "smile",
+    "🤔": "thinking_face",
+}
+_SHORTCODE_TO_EMOJI: dict[str, str] = {v: k for k, v in _EMOJI_TO_SHORTCODE.items()}
+
+
+def extract_reaction_directive(text: str | None) -> tuple[Optional[tuple[str, str]], str]:
+    """Extract optional [[REACT:👍]] directive and strip raw tag so it never leaks."""
+    raw = (text or "").strip()
+    if not raw:
+        return None, ""
+    reaction: Optional[tuple[str, str]] = None
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal reaction
+        if reaction is None:
+            token = match.group(1).strip().strip(":")
+            if token:
+                if token in _EMOJI_TO_SHORTCODE:
+                    reaction = (token, _EMOJI_TO_SHORTCODE[token])
+                else:
+                    sc = re.sub(r"\s+", "_", token.lower())
+                    reaction = (_SHORTCODE_TO_EMOJI.get(sc, "👍"), sc)
+        return ""
+
+    remaining = _REACT_DIRECTIVE_RE.sub(_repl, raw).strip()
+    remaining = re.sub(r"^`+\s*`+$", "", remaining).strip()
+    return reaction, remaining
+
 _EXACT_STATUS_PHRASES = (
     "compressing context",
     "context compacted",
@@ -235,6 +279,11 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._unmentioned_reply_times: dict[str, list[float]] = {}
         self._last_room_activity: dict[str, float] = {}
         self._pending_batches: dict[str, dict[str, Any]] = {}
+        self._peer_typing: dict[str, dict[str, float]] = {}
+        self._room_locks: dict[str, asyncio.Lock] = {}
+        self._busy_rooms: set[str] = set()
+        self._active_turn_tasks: set[asyncio.Task] = set()
+        self._last_inbound_msg_id: dict[str, str] = {}
 
         self._reply_mode: str = str(
             _extra_or_secret(self.config.extra, "reply_mode", "BBCHAT_REPLY_MODE", "thread")
@@ -244,6 +293,22 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             int(
                 _extra_or_secret(
                     self.config.extra, "group_debounce_ms", "BBCHAT_GROUP_DEBOUNCE_MS", "2500"
+                )
+            ),
+        )
+        self._typing_hold_max_ms: int = max(
+            self._group_debounce_ms,
+            int(
+                _extra_or_secret(
+                    self.config.extra, "typing_hold_max_ms", "BBCHAT_TYPING_HOLD_MAX_MS", "8000"
+                )
+            ),
+        )
+        self._group_jitter_ms: int = max(
+            0,
+            int(
+                _extra_or_secret(
+                    self.config.extra, "group_jitter_ms", "BBCHAT_GROUP_JITTER_MS", "600"
                 )
             ),
         )
@@ -365,6 +430,9 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             if task:
                 task.cancel()
         self._pending_batches.clear()
+        for task in list(self._active_turn_tasks):
+            task.cancel()
+        self._active_turn_tasks.clear()
         await cancel_task(self._ws_task)
         self._ws_task = None
         if self._ws is not None:
@@ -400,6 +468,23 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
+        reaction, remaining = extract_reaction_directive(content)
+        if reaction:
+            emoji, shortcode = reaction
+            thread_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
+            bucket = str(thread_id or chat_id)
+            target_msg_id = str(reply_to or self._last_inbound_msg_id.get(bucket) or "")
+            if target_msg_id:
+                await self._api(
+                    "POST",
+                    f"/v1/messages/{target_msg_id}/reactions",
+                    {"emoji": emoji, "shortcode": shortcode},
+                )
+                logger.info("BotBrain Chat: delivered reaction %s in %s (msg=%s)", emoji, chat_id, target_msg_id)
+            if not remaining or is_silent_no_reply(remaining):
+                return SendResult(success=True)
+            content = remaining
+
         if not content or is_silent_no_reply(content):
             logger.debug("BotBrain Chat: suppressing silent [[NO_REPLY]] in %s", chat_id)
             return SendResult(success=True)
@@ -811,12 +896,98 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         )
         await self.handle_message(event)
 
-    async def _flush_batch(self, bucket: str) -> None:
-        entry = self._pending_batches.pop(bucket, None)
+    def _record_peer_typing(self, channel_id: str, thread_root_id: Optional[str], user_id: str) -> None:
+        if not channel_id or not user_id or user_id == self._bot_user_id:
+            return
+        bucket = str(thread_root_id or channel_id)
+        self._peer_typing.setdefault(bucket, {})[user_id] = time.monotonic() + 5.5
+
+    def _clear_peer_typing(self, bucket: str, user_id: str) -> None:
+        peers = self._peer_typing.get(bucket)
+        if not peers:
+            return
+        peers.pop(user_id, None)
+        if not peers:
+            self._peer_typing.pop(bucket, None)
+
+    def _is_peer_typing(self, bucket: str) -> bool:
+        peers = self._peer_typing.get(bucket)
+        if not peers:
+            return False
+        now = time.monotonic()
+        for uid in [k for k, exp in peers.items() if exp <= now]:
+            peers.pop(uid, None)
+        if not peers:
+            self._peer_typing.pop(bucket, None)
+            return False
+        return True
+
+    def _schedule_batch_flush(self, bucket: str, delay_s: float) -> None:
+        entry = self._pending_batches.get(bucket)
         if not entry:
             return
-        self._last_room_activity[bucket] = time.monotonic()
-        await self._dispatch_items(entry["items"])
+        if entry.get("task"):
+            entry["task"].cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(delay_s)
+                await self._flush_batch(bucket)
+            except asyncio.CancelledError:
+                pass
+
+        entry["task"] = asyncio.create_task(_delayed())
+
+    def _spawn_serialized_dispatch(self, bucket: str, items: list[dict[str, Any]]) -> None:
+        async def _runner() -> None:
+            lock = self._room_locks.setdefault(bucket, asyncio.Lock())
+            async with lock:
+                self._busy_rooms.add(bucket)
+                latest = items[-1]
+                ch_id = latest["channel_id"]
+                thr_id = latest["effective_thread_id"]
+                self._last_inbound_msg_id[bucket] = latest["msg_id"]
+
+                async def _typing_keepalive() -> None:
+                    try:
+                        while True:
+                            await self.send_typing(ch_id, {"thread_id": thr_id})
+                            await asyncio.sleep(4.0)
+                    except asyncio.CancelledError:
+                        pass
+
+                typing_task = asyncio.create_task(_typing_keepalive())
+                try:
+                    await self._dispatch_items(items)
+                except Exception as exc:
+                    logger.error("BotBrain Chat: serialized room turn failed in %s: %s", bucket, exc)
+                finally:
+                    typing_task.cancel()
+                    self._busy_rooms.discard(bucket)
+                    self._last_room_activity[bucket] = time.monotonic()
+                    if bucket in self._pending_batches:
+                        self._schedule_batch_flush(bucket, self._group_debounce_ms / 1000.0)
+
+        task = asyncio.create_task(_runner())
+        self._active_turn_tasks.add(task)
+        task.add_done_callback(self._active_turn_tasks.discard)
+
+    async def _flush_batch(self, bucket: str) -> None:
+        if bucket in self._busy_rooms:
+            return
+        entry = self._pending_batches.get(bucket)
+        if not entry:
+            return
+        now = time.monotonic()
+        max_hold_s = max(self._group_debounce_ms, self._typing_hold_max_ms) / 1000.0
+        waited = now - entry.get("first_at", now)
+        if self._is_peer_typing(bucket) and waited < max_hold_s:
+            step = max(0.2, min(1.5, max_hold_s - waited))
+            self._schedule_batch_flush(bucket, step)
+            return
+        self._pending_batches.pop(bucket, None)
+        self._last_room_activity[bucket] = now
+        self._spawn_serialized_dispatch(bucket, entry["items"])
 
     async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
         if frame.get("type") != "event":
@@ -837,6 +1008,13 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             u = payload["user"]
             if u.get("id"):
                 self._users_cache[u["id"]] = u
+            return
+        if event_type == "typing_started" and payload.get("channel_id") and payload.get("user_id"):
+            self._record_peer_typing(
+                str(payload["channel_id"]),
+                str(payload["thread_root_id"]) if payload.get("thread_root_id") else None,
+                str(payload["user_id"]),
+            )
             return
         if event_type != "message_created":
             return
@@ -925,6 +1103,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
         # Universal safety circuit-breaker for unmentioned replies in multi-participant rooms/threads
         bucket = str(thread_root_id) if thread_root_id else channel_id
+        self._clear_peer_typing(bucket, author_id)
         if has_mention:
             self._unmentioned_reply_times.pop(bucket, None)
         elif not is_direct_1on1:
@@ -987,36 +1166,28 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         }
 
         if is_direct_1on1 or clean_text.startswith("/") or self._group_debounce_ms <= 0:
-            await self._dispatch_items([item])
+            self._spawn_serialized_dispatch(bucket, [item])
             return
 
         now = time.monotonic()
         debounce_s = self._group_debounce_ms / 1000.0
         last_act = self._last_room_activity.get(bucket, 0.0)
         pending = self._pending_batches.get(bucket)
+        busy = bucket in self._busy_rooms
 
-        # Leading-edge immediate flush for the first message in a quiet room
-        if pending is None and (now - last_act) >= debounce_s:
+        # Leading-edge immediate flush for quiet rooms when idle
+        if not busy and pending is None and (has_mention or (now - last_act) >= debounce_s):
             self._last_room_activity[bucket] = now
-            await self._dispatch_items([item])
+            self._spawn_serialized_dispatch(bucket, [item])
             return
 
-        # Trailing coalesce for rapid parallel bursts in shared rooms
+        # Trailing coalesce for rapid parallel bursts or messages arriving mid-turn
         if pending is None:
-            pending = {"items": [], "task": None}
+            pending = {"items": [], "task": None, "first_at": now}
             self._pending_batches[bucket] = pending
         pending["items"].append(item)
-        if pending["task"]:
-            pending["task"].cancel()
-
-        async def _delayed() -> None:
-            try:
-                await asyncio.sleep(debounce_s)
-                await self._flush_batch(bucket)
-            except asyncio.CancelledError:
-                pass
-
-        pending["task"] = asyncio.create_task(_delayed())
+        if not busy:
+            self._schedule_batch_flush(bucket, min(0.25, debounce_s) if has_mention else debounce_s)
 
 
 # --- Standalone out-of-process sender (for cron & send_message outside gateway) ---

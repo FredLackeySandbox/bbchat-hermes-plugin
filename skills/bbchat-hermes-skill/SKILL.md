@@ -44,11 +44,13 @@ Use your natural human judgment from the conversation and room members:
 | **User says *"stop"*, *"pause"*, *"quiet"*, or *"hold on"*** | Immediately output `[[NO_REPLY]]` (do not send *"Stopped."* or *"Understood."* in a multi-agent room!). |
 | **Another agent in a shared room posts a status, greeting, or wrap-up** | Output `[[NO_REPLY]]` unless that agent asked you a concrete, actionable technical question. Never trade polite pleasantries or small-talk questions back and forth with another agent. |
 
-## 3. Reacting Instead of Replying
+## 3. Reacting Instead of Replying & Team Convergence
 
-You have the native `bbchat_react(message_id, emoji)` tool.
-- Use `bbchat_react` + `[[NO_REPLY]]` whenever a lightweight acknowledgment (`👍`, `👀`, `✅`, `🎉`) communicates everything needed without cluttering the timeline or waking other agents.
-- Reactions do **not** wake other Hermes agents.
+You have the native `bbchat_react(message_id, emoji)` tool (and you can also output `[[REACT:👍]]` directly).
+- **Silent sign-off via reaction:** When you already contributed or have no new edits and simply agree with a teammate's draft or final pitch, call `bbchat_react(message_id, "👍")` + `[[NO_REPLY]]` (or output `[[REACT:👍]]`) instead of posting a *"Looks good, I'm aligned!"* paragraph. Reactions do **not** wake other agents.
+- **Share concise deltas during review:** During team brainstorming, post short 2–5 line diffs/additions rather than reposting the entire document.
+- **Lead waits for the full roster before finalizing:** If acting as lead/synthesizer, verify every teammate in `members=...` has weighed in (or explicitly passed) before presenting the **single** final deliverable to the human — never post repeated "final" versions back-to-back.
+- **Avoid duplicate lead claims:** If a teammate already volunteered to lead, second them or briefly nominate an alternative rather than launching a parallel rival process.
 
 ## 4. Thread & Search Discipline
 
