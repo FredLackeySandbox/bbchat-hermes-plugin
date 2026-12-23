@@ -224,10 +224,20 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._backfilled_threads: set[str] = set()
         self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
+        self._last_room_activity: dict[str, float] = {}
+        self._pending_batches: dict[str, dict[str, Any]] = {}
 
         self._reply_mode: str = str(
             _extra_or_secret(self.config.extra, "reply_mode", "BBCHAT_REPLY_MODE", "thread")
         ).strip().lower()
+        self._group_debounce_ms: int = max(
+            0,
+            int(
+                _extra_or_secret(
+                    self.config.extra, "group_debounce_ms", "BBCHAT_GROUP_DEBOUNCE_MS", "2500"
+                )
+            ),
+        )
 
     # --- HTTP helpers ---
 
@@ -341,6 +351,11 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._closing = True
+        for entry in list(self._pending_batches.values()):
+            task = entry.get("task")
+            if task:
+                task.cancel()
+        self._pending_batches.clear()
         await cancel_task(self._ws_task)
         self._ws_task = None
         if self._ws is not None:
@@ -647,6 +662,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         msg_id: str,
         explicit_mentions: list[str],
         thread_root_id: Optional[str],
+        batch_count: int = 1,
     ) -> str:
         ch_id = str(ch.get("id", ""))
         ch_kind = str(ch.get("kind", "public"))
@@ -700,9 +716,96 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         elif prev_sig != members_str:
             lines.append(f"[bbchat members: {members_str}]")
 
+        if batch_count > 1:
+            if explicit_mentions:
+                lines.append(f"[mentions: {', '.join(explicit_mentions)}]")
+            return ("\n".join(lines) + "\n") if lines else ""
+
         mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
         lines.append(f"[msg={msg_id}{mentions_part}]")
         return "\n".join(lines) + f"\n{sender_str}: "
+
+    async def _dispatch_items(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        latest = items[-1]
+        ch = latest["ch"]
+        channel_id = latest["channel_id"]
+        ch_name = latest["ch_name"]
+        ch_kind = latest["ch_kind"]
+        is_direct_1on1 = latest["is_direct_1on1"]
+        thread_root_id = latest["thread_root_id"]
+        effective_thread_id = latest["effective_thread_id"]
+        author = latest["author"]
+        author_id = latest["author_id"]
+        author_handle = latest["author_handle"]
+        msg = latest["msg"]
+        msg_id = latest["msg_id"]
+        chat_type = _CHANNEL_KIND_TO_CHAT_TYPE.get(ch_kind, "channel")
+
+        if len(items) == 1:
+            clean_text = latest["clean_text"]
+            if not clean_text.startswith("/") and not is_direct_1on1:
+                header = await self._build_room_context_header(
+                    ch,
+                    author,
+                    msg_id,
+                    latest["explicit_mentions"],
+                    str(thread_root_id) if thread_root_id else None,
+                    1,
+                )
+                text = header + clean_text
+            else:
+                text = clean_text
+        else:
+            all_mentions = list(dict.fromkeys(m for it in items for m in it["explicit_mentions"]))
+            lines = []
+            for it in items:
+                a = it["author"]
+                dn = a.get("display_name") or a.get("handle") or "Member"
+                h = a.get("handle") or ""
+                who = f"{dn} (@{h})" if h else dn
+                lines.append(f"- {who} [msg={it['msg_id']}]: {it['clean_text']}")
+            header = await self._build_room_context_header(
+                ch,
+                author,
+                msg_id,
+                all_mentions,
+                str(thread_root_id) if thread_root_id else None,
+                len(items),
+            )
+            text = header + "\n".join(lines)
+
+        source = self.build_source(
+            chat_id=channel_id,
+            chat_name=ch_name,
+            chat_type=chat_type,
+            user_id=author_id,
+            user_name=author_handle,
+            thread_id=effective_thread_id,
+            message_id=msg_id,
+            is_bot=False,
+        )
+        # Keep one unified Hermes session per shared room (Group DM / channel) across all
+        # participants while preserving user_id for auth/audit, matching our session-init header.
+        if not is_direct_1on1 and hasattr(source, "shared_session"):
+            source.shared_session = True
+        msg_type = MessageType.COMMAND if text.startswith("/") else MessageType.TEXT
+        event = MessageEvent(
+            text=text,
+            message_type=msg_type,
+            source=source,
+            raw_message=msg,
+            message_id=msg_id,
+        )
+        await self.handle_message(event)
+
+    async def _flush_batch(self, bucket: str) -> None:
+        entry = self._pending_batches.pop(bucket, None)
+        if not entry:
+            return
+        self._last_room_activity[bucket] = time.monotonic()
+        await self._dispatch_items(entry["items"])
 
     async def _handle_ws_frame(self, frame: dict[str, Any]) -> None:
         if frame.get("type") != "event":
@@ -847,40 +950,59 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
         author = await self._get_user(author_id)
         author_handle = str(author.get("handle") or author_id)
-        chat_type = _CHANNEL_KIND_TO_CHAT_TYPE.get(ch_kind, "channel")
+        explicit_mentions: list[str] = []
+        if has_mention and self._bot_handle:
+            explicit_mentions.append(f"@{self._bot_handle}")
+        explicit_mentions.extend(other_mentions)
 
-        # Add compact situational awareness header for Group DMs, channels, and threads
-        # (skip slash commands so Hermes command parsing works natively)
-        if not clean_text.startswith("/") and not is_direct_1on1:
-            explicit_mentions: list[str] = []
-            if has_mention and self._bot_handle:
-                explicit_mentions.append(f"@{self._bot_handle}")
-            explicit_mentions.extend(other_mentions)
-            header = await self._build_room_context_header(
-                ch, author, msg_id, explicit_mentions, str(thread_root_id) if thread_root_id else None
-            )
-            clean_text = header + clean_text
+        item = {
+            "ch": ch,
+            "channel_id": channel_id,
+            "ch_name": ch_name,
+            "ch_kind": ch_kind,
+            "is_direct_1on1": is_direct_1on1,
+            "thread_root_id": thread_root_id,
+            "effective_thread_id": effective_thread_id,
+            "author": author,
+            "author_id": author_id,
+            "author_handle": author_handle,
+            "msg": msg,
+            "msg_id": msg_id,
+            "clean_text": clean_text,
+            "explicit_mentions": explicit_mentions,
+        }
 
-        source = self.build_source(
-            chat_id=channel_id,
-            chat_name=ch_name,
-            chat_type=chat_type,
-            user_id=author_id,
-            user_name=author_handle,
-            thread_id=effective_thread_id,
-            message_id=msg_id,
-            is_bot=False,
-        )
+        if is_direct_1on1 or clean_text.startswith("/") or self._group_debounce_ms <= 0:
+            await self._dispatch_items([item])
+            return
 
-        msg_type = MessageType.COMMAND if clean_text.startswith("/") else MessageType.TEXT
-        event = MessageEvent(
-            text=clean_text,
-            message_type=msg_type,
-            source=source,
-            raw_message=msg,
-            message_id=msg_id,
-        )
-        await self.handle_message(event)
+        now = time.monotonic()
+        debounce_s = self._group_debounce_ms / 1000.0
+        last_act = self._last_room_activity.get(bucket, 0.0)
+        pending = self._pending_batches.get(bucket)
+
+        # Leading-edge immediate flush for the first message in a quiet room
+        if pending is None and (now - last_act) >= debounce_s:
+            self._last_room_activity[bucket] = now
+            await self._dispatch_items([item])
+            return
+
+        # Trailing coalesce for rapid parallel bursts in shared rooms
+        if pending is None:
+            pending = {"items": [], "task": None}
+            self._pending_batches[bucket] = pending
+        pending["items"].append(item)
+        if pending["task"]:
+            pending["task"].cancel()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(debounce_s)
+                await self._flush_batch(bucket)
+            except asyncio.CancelledError:
+                pass
+
+        pending["task"] = asyncio.create_task(_delayed())
 
 
 # --- Standalone out-of-process sender (for cron & send_message outside gateway) ---
@@ -1023,9 +1145,9 @@ _PLATFORM_HINT = (
     "`[bbchat session: you=... | room=... id=... | members=...]` header, and every turn includes `[msg=<id>]` plus `Sender (@handle): message`. "
     "Judge organically whether the message applies to you: reply warmly and concisely (addressed to the sender) when spoken to directly or when a message is addressed openly to the group/room (no @mention or name required). "
     "Speak ONLY for yourself: never speak on behalf of or summarize another teammate, never 'pass the mic' to another teammate in the room (e.g. never end with 'Alan?' or 'Grace, what about you?'), and do NOT ask follow-up small-talk questions to other teammates/agents in the room. "
-    "If a message is directed at someone else, is another teammate/agent greeting or answering the user, "
+    "If a message is directed at someone else, is another teammate/agent greeting or answering the user (even if they mention your name as a room member or say 'Hello Ada and Alice'), "
     "is a closing acknowledgment ('thanks', 'sounds good', '👍', 'I'll pause here'), or the user asks you to stop/pause, respond with ONLY the exact "
-    "sentinel `[[NO_REPLY]]` (never write prose like 'No reply needed' or 'Stopped' in a shared room—posting prose wakes other agents!). "
+    "sentinel `[[NO_REPLY]]` (never post a second greeting back to a teammate like 'Hi Hedy—glad to be here too!' and never write prose like 'No reply needed' or 'Stopped' in a shared room—posting prose wakes other agents!). "
     "For lightweight acknowledgments in shared rooms, you may call `bbchat_react(message_id, '👍')` and then output `[[NO_REPLY]]`. "
     "Use `bbchat_search_messages`, `bbchat_get_thread`, `bbchat_read_channel`, `bbchat_list_channels`, `bbchat_list_users`, and `bbchat_react` "
     "whenever helpful."
