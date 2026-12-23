@@ -94,6 +94,15 @@ _HERMES_SYSTEM_NOTICE_PREFIXES = (
     "stopped before this turn started.",
     "operation interrupted: retrying empty response",
     "💾 self-improvement review",
+    "⚠️ hermes is shutting down",
+    "⚠ hermes is shutting down",
+    "hermes is shutting down",
+    "♻️ gateway online",
+    "♻ gateway online",
+    "gateway online —",
+    "gateway online -",
+    "gateway restarting",
+    "gateway shutting down",
 )
 
 
@@ -589,6 +598,8 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(self._bot_handle)}(?:[^A-Za-z0-9_]|$)"
             if re.search(pat, plain_text, flags=re.IGNORECASE):
                 return True
+        if re.search(r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)", plain_text, flags=re.IGNORECASE):
+            return True
         if self._bot_user_id and body is not None:
             try:
                 if f'"user_id":"{self._bot_user_id}"' in json.dumps(body, separators=(",", ":")):
@@ -845,6 +856,9 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             return
 
         ch = await self._get_channel(channel_id)
+        member_ids = [str(uid) for uid in (ch.get("member_ids") or [])]
+        if self._bot_user_id and member_ids and self._bot_user_id not in member_ids:
+            return
         ch_kind = str(ch.get("kind", "public"))
         ch_name = str(ch.get("name", channel_id))
         is_direct_1on1 = ch_kind == "direct"
@@ -1016,6 +1030,10 @@ async def _standalone_send(
     media_files: Optional[list[Any]] = None,
     force_document: bool = False,
 ) -> dict[str, Any]:
+    if is_silent_no_reply(message) or is_hermes_system_notice(message):
+        logger.info("BotBrain Chat standalone send: suppressing internal/silent notice for %s", chat_id)
+        return {"ok": True, "suppressed": True}
+
     try:
         import aiohttp
     except ImportError:
