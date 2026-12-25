@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import re
 import sys
+import tempfile
 import time
 import types
 from pathlib import Path
@@ -243,3 +244,54 @@ def test_bundled_skills_present() -> None:
     assert etiquette.is_file()
     et_text = etiquette.read_text(encoding="utf-8")
     assert "bbchat-etiquette" in et_text
+
+
+def test_client_id_and_installation_id_persistence() -> None:
+    adapter_mod = _load_adapter_module()
+    tools_mod = sys.modules["bbchat_hermes_testpkg.tools"]
+    from gateway.config import PlatformConfig
+
+    assert tools_mod.BBCHAT_CLIENT_ID == "bbchat-hermes/0.1.0"
+    assert tools_mod.normalize_installation_id("  k7m9p2x4qr\n") == "K7M9P2X4QR"
+    assert tools_mod.normalize_installation_id("short") is None
+    assert tools_mod.normalize_installation_id("bad-id!") is None
+    assert tools_mod.normalize_installation_id("A" * 17) is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        assert tools_mod.load_installation_id(state_dir=tmp_path) is None
+        assert tools_mod.save_installation_id("k7m9p2x4qr", state_dir=tmp_path) == "K7M9P2X4QR"
+        assert (tmp_path / ".bbchat-installation-id").read_text(encoding="utf-8").strip() == "K7M9P2X4QR"
+        assert tools_mod.load_installation_id(state_dir=tmp_path) == "K7M9P2X4QR"
+        assert tools_mod.load_installation_id(state_dir=tmp_path, env_override="abc12345") == "ABC12345"
+
+    assert tools_mod.build_ws_hello_frame(tools_mod.BBCHAT_CLIENT_ID, None) == {
+        "type": "hello",
+        "client": "bbchat-hermes/0.1.0",
+    }
+    assert tools_mod.build_ws_hello_frame(tools_mod.BBCHAT_CLIENT_ID, "k7m9p2x4qr") == {
+        "type": "hello",
+        "client": "bbchat-hermes/0.1.0",
+        "installation_id": "K7M9P2X4QR",
+    }
+
+    cfg = PlatformConfig(
+        extra={
+            "url": "http://localhost:8080",
+            "token": "bbpat_test",
+            "installation_id": "k7m9p2x4qr",
+        }
+    )
+    orig_platform = adapter_mod.Platform
+    try:
+        orig_platform(adapter_mod.PLATFORM_NAME)
+    except ValueError:
+        adapter_mod.Platform = lambda name: name
+    try:
+        inst = adapter_mod.BotBrainChatAdapter(cfg)
+    finally:
+        adapter_mod.Platform = orig_platform
+    hdrs = inst._headers()
+    assert hdrs["X-BBChat-Client"] == "bbchat-hermes/0.1.0"
+    assert hdrs["User-Agent"] == "bbchat-hermes/0.1.0"
+    assert hdrs["X-BBChat-Installation-Id"] == "K7M9P2X4QR"

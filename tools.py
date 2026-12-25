@@ -13,6 +13,70 @@ from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import get_scoped_secret
 
+BBCHAT_CLIENT_ID = "bbchat-hermes/0.1.0"
+INSTALLATION_ID_FILENAME = ".bbchat-installation-id"
+_INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9]{6,16}$")
+
+
+def normalize_installation_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().upper()
+    return cleaned if _INSTALLATION_ID_RE.match(cleaned) else None
+
+
+def resolve_hermes_state_dir() -> Path:
+    raw = (os.environ.get("HERMES_HOME") or "").strip()
+    return Path(raw) if raw else (Path.home() / ".hermes")
+
+
+def load_installation_id(
+    state_dir: Optional[Path] = None,
+    env_override: Optional[str] = None,
+) -> Optional[str]:
+    for candidate in (
+        env_override,
+        get_scoped_secret("BBCHAT_INSTALLATION_ID"),
+        os.environ.get("BBCHAT_INSTALLATION_ID"),
+    ):
+        norm = normalize_installation_id(candidate)
+        if norm:
+            return norm
+    try:
+        path = (state_dir or resolve_hermes_state_dir()) / INSTALLATION_ID_FILENAME
+        if path.is_file():
+            return normalize_installation_id(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def save_installation_id(
+    raw: Optional[str],
+    state_dir: Optional[Path] = None,
+) -> Optional[str]:
+    norm = normalize_installation_id(raw)
+    if not norm:
+        return None
+    try:
+        root = state_dir or resolve_hermes_state_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        (root / INSTALLATION_ID_FILENAME).write_text(f"{norm}\n", encoding="utf-8")
+    except Exception:
+        pass
+    return norm
+
+
+def build_ws_hello_frame(
+    client_id: str = BBCHAT_CLIENT_ID,
+    installation_id: Optional[str] = None,
+) -> dict[str, str]:
+    frame: dict[str, str] = {"type": "hello", "client": client_id}
+    norm = normalize_installation_id(installation_id)
+    if norm:
+        frame["installation_id"] = norm
+    return frame
+
 
 def resolve_bbchat_credentials(extra: Optional[dict[str, Any]] = None) -> tuple[str, str]:
     """Resolve (base_url, token) from env, config extra, or ~/.config/bbchat/config.json."""
@@ -60,16 +124,25 @@ def _http_get_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
         if clean:
             query = "?" + urllib.parse.urlencode(clean)
 
+    inst_id = load_installation_id()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "X-BBChat-Client": BBCHAT_CLIENT_ID,
+        "User-Agent": BBCHAT_CLIENT_ID,
+    }
+    if inst_id:
+        headers["X-BBChat-Installation-Id"] = inst_id
+
     req = urllib.request.Request(
         f"{base_url}{path}{query}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        },
+        headers=headers,
         method="GET",
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
+            if not inst_id:
+                save_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:400]
@@ -82,18 +155,27 @@ def _http_post_json(path: str, payload: dict[str, Any]) -> Any:
     base_url, token = resolve_bbchat_credentials()
     if not base_url or not token:
         return {"error": "BBCHAT_URL and BBCHAT_TOKEN (or BBCHAT_PROFILE) are not configured."}
+    inst_id = load_installation_id()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-BBChat-Client": BBCHAT_CLIENT_ID,
+        "User-Agent": BBCHAT_CLIENT_ID,
+    }
+    if inst_id:
+        headers["X-BBChat-Installation-Id"] = inst_id
+
     req = urllib.request.Request(
         f"{base_url}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        },
+        headers=headers,
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
+            if not inst_id:
+                save_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {"ok": True}
     except urllib.error.HTTPError as exc:

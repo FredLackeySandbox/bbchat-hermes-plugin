@@ -44,7 +44,15 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator, cancel_task
 
 from .richtext import markdown_to_richtext
-from .tools import register_bbchat_tools, resolve_bbchat_credentials
+from .tools import (
+    BBCHAT_CLIENT_ID,
+    build_ws_hello_frame,
+    load_installation_id,
+    normalize_installation_id,
+    register_bbchat_tools,
+    resolve_bbchat_credentials,
+    save_installation_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +356,9 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._bot_handle: str = ""
         self._bot_display_name: str = ""
         self._workspace_id: str = ""
+        self._installation_id: Optional[str] = load_installation_id(
+            env_override=_extra_or_secret(self.config.extra, "installation_id", "BBCHAT_INSTALLATION_ID", "")
+        )
 
         self._session: Any = None
         self._ws: Any = None
@@ -418,12 +429,33 @@ class BotBrainChatAdapter(BasePlatformAdapter):
 
     # --- HTTP helpers ---
 
+    def _capture_installation_id(self, raw: Optional[str]) -> None:
+        if self._installation_id is not None:
+            return
+        norm = save_installation_id(raw)
+        if norm:
+            self._installation_id = norm
+
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
         }
+        if self._installation_id:
+            headers["X-BBChat-Installation-Id"] = self._installation_id
+        return headers
+
+    def _ws_headers(self) -> dict[str, str]:
+        headers = {
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
+        }
+        if self._installation_id:
+            headers["X-BBChat-Installation-Id"] = self._installation_id
+        return headers
 
     async def _api(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> Any:
         if not self._session:
@@ -433,6 +465,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             async with self._session.request(
                 method, url, headers=self._headers(), json=payload
             ) as resp:
+                self._capture_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
                 if resp.status >= 400:
                     body = await resp.text()
                     logger.warning("BotBrain Chat %s %s -> HTTP %d: %s", method, path, resp.status, body[:300])
@@ -489,6 +522,8 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._closing = False
 
         whoami = await self._api("GET", "/v1/auth/whoami")
+        if isinstance(whoami, dict):
+            self._capture_installation_id(whoami.get("installation_id"))
         if not isinstance(whoami, dict) or not whoami.get("user"):
             logger.error("BotBrain Chat: authentication failed at %s — check BBCHAT_TOKEN", self._base_url)
             await self._session.close()
@@ -787,7 +822,8 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         ws_url = self._build_ws_url()
         safe_log = ws_url.split("?")[0]
         logger.info("BotBrain Chat: connecting WS %s (after_seq=%s)", safe_log, self._last_event_seq)
-        self._ws = await self._session.ws_connect(ws_url, heartbeat=30.0)
+        self._ws = await self._session.ws_connect(ws_url, headers=self._ws_headers(), heartbeat=30.0)
+        await self._ws.send_json(build_ws_hello_frame(BBCHAT_CLIENT_ID, self._installation_id))
         logger.info("BotBrain Chat: WebSocket live for @%s", self._bot_handle)
 
         async for raw_msg in self._ws:
@@ -1427,11 +1463,16 @@ async def _standalone_send(
     if not base_url or not token:
         return send_error("BotBrain Chat standalone send: BBCHAT_URL and BBCHAT_TOKEN must be set")
 
+    inst_id = load_installation_id(env_override=extra.get("installation_id"))
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "X-BBChat-Client": BBCHAT_CLIENT_ID,
+        "User-Agent": BBCHAT_CLIENT_ID,
     }
+    if inst_id:
+        headers["X-BBChat-Installation-Id"] = inst_id
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
             target_id = chat_id.strip().lstrip("#")
@@ -1440,6 +1481,11 @@ async def _standalone_send(
                     f"{base_url}/v1/channels?q={_quote(target_id, safe='')}&limit=25",
                     headers=headers,
                 ) as ch_resp:
+                    if not inst_id:
+                        saved_id = save_installation_id(ch_resp.headers.get("X-BBChat-Installation-Id"))
+                        if saved_id:
+                            inst_id = saved_id
+                            headers["X-BBChat-Installation-Id"] = saved_id
                     if ch_resp.status == 200:
                         chans = await ch_resp.json()
                         for ch in chans:
@@ -1458,6 +1504,8 @@ async def _standalone_send(
                 headers=headers,
                 json=payload,
             ) as resp:
+                if not inst_id:
+                    save_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
                 if resp.status >= 400:
                     body = await resp.text()
                     return send_error(f"BotBrain Chat API error ({resp.status}): {body[:300]}")
@@ -1508,12 +1556,14 @@ _ENV_SPEC = (
     ("BBCHAT_TYPING_HOLD_MAX_MS", "typing_hold_max_ms", str),
     ("BBCHAT_STAGGER_MIN_MS", "stagger_min_ms", str),
     ("BBCHAT_STAGGER_MAX_MS", "stagger_max_ms", str),
+    ("BBCHAT_INSTALLATION_ID", "installation_id", str),
 )
 
 _YAML_BRIDGE = (
     ("url", "BBCHAT_URL", "str"),
     ("token", "BBCHAT_TOKEN", "str"),
     ("profile", "BBCHAT_PROFILE", "str"),
+    ("installation_id", "BBCHAT_INSTALLATION_ID", "str"),
     ("reply_mode", "BBCHAT_REPLY_MODE", "lower"),
     ("require_mention", "BBCHAT_REQUIRE_MENTION", "lower"),
     ("group_dm_mode", "BBCHAT_GROUP_DM_MODE", "lower"),
