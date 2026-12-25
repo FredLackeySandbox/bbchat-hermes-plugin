@@ -162,6 +162,86 @@ def is_silent_no_reply(content: str) -> bool:
     return bool(_NO_REPLY_RE.match(content.strip()))
 
 
+def is_direct_mention(
+    plain_text: str | None,
+    self_handle: str,
+    body: Any = None,
+    self_user_id: str = "",
+) -> bool:
+    """Return True when plain_text or RichText AST directly mentions self_handle or self_user_id."""
+    text = str(plain_text or "")
+    if self_handle:
+        pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(self_handle)}(?:[^A-Za-z0-9_]|$)"
+        if re.search(pat, text, flags=re.IGNORECASE):
+            return True
+    if self_user_id and body is not None:
+        try:
+            if f'"user_id":"{self_user_id}"' in json.dumps(body, separators=(",", ":")):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_mentioned(
+    plain_text: str | None,
+    self_handle: str,
+    body: Any = None,
+    self_user_id: str = "",
+) -> bool:
+    """Return True when plain_text or RichText AST mentions self directly or via broadcast."""
+    if is_direct_mention(plain_text, self_handle, body, self_user_id):
+        return True
+    text = str(plain_text or "")
+    return bool(
+        re.search(
+            r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def compute_stagger_delay_ms(
+    *,
+    is_direct: bool,
+    direct_mention: bool,
+    recently_participated: bool = False,
+    min_ms: int = 2000,
+    max_ms: int = 10_000,
+    recent_min_ms: int = 1200,
+    recent_max_ms: int = 3500,
+    rng: Any = None,
+) -> int:
+    if is_direct or direct_mention:
+        return 0
+    r = (rng or random.random)()
+    if recently_participated:
+        lo = max(0, recent_min_ms)
+        hi = max(lo, recent_max_ms)
+        return int(round(lo + r * (hi - lo)))
+    lo = max(0, min_ms)
+    hi = max(lo, max_ms)
+    return int(round(lo + r * (hi - lo)))
+
+
+def format_room_update_block(
+    room_update_lines: list[str] | None = None,
+    active_typers: list[str] | None = None,
+) -> str:
+    """Format pre-LLM live room activity and active typers block."""
+    lines: list[str] = []
+    if room_update_lines:
+        lines.append("[room activity while you waited]")
+        lines.extend(room_update_lines)
+        lines.append(
+            "[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]"
+        )
+    if active_typers:
+        lines.append(f"[currently typing: {', '.join(active_typers)}]")
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
 def _line_is_system_notice(line: str) -> bool:
     s = (line or "").strip().lower()
     if not s:
@@ -279,6 +359,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         self._channels_cache: dict[str, dict[str, Any]] = {}
         self._users_cache: dict[str, dict[str, Any]] = {}
         self._participated_threads: set[str] = set()
+        self._last_spoke_at: dict[str, float] = {}
         self._backfilled_threads: set[str] = set()
         self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
@@ -305,7 +386,24 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             self._group_debounce_ms,
             int(
                 _extra_or_secret(
-                    self.config.extra, "typing_hold_max_ms", "BBCHAT_TYPING_HOLD_MAX_MS", "8000"
+                    self.config.extra, "typing_hold_max_ms", "BBCHAT_TYPING_HOLD_MAX_MS", "20000"
+                )
+            ),
+        )
+        self._typing_step_ms: int = 4000
+        self._stagger_min_ms: int = max(
+            0,
+            int(
+                _extra_or_secret(
+                    self.config.extra, "stagger_min_ms", "BBCHAT_STAGGER_MIN_MS", "2000"
+                )
+            ),
+        )
+        self._stagger_max_ms: int = max(
+            self._stagger_min_ms,
+            int(
+                _extra_or_secret(
+                    self.config.extra, "stagger_max_ms", "BBCHAT_STAGGER_MAX_MS", "10000"
                 )
             ),
         )
@@ -520,6 +618,7 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             msg_id = str(saved["id"])
             bucket = thread_root_id or chat_id
             now = time.monotonic()
+            self._last_spoke_at[bucket] = now
             recent = [t for t in self._unmentioned_reply_times.get(bucket, []) if now - t < 60.0]
             recent.append(now)
             self._unmentioned_reply_times[bucket] = recent
@@ -548,17 +647,37 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         return SendResult(success=True, message_id=str(saved["id"]))
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
-        if self._ws is None or self._ws.closed:
-            return
         thread_root_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
+        if self._ws is not None and not self._ws.closed:
+            try:
+                await self._ws.send_json({
+                    "type": "typing",
+                    "channel_id": chat_id,
+                    "thread_root_id": thread_root_id,
+                })
+                return
+            except Exception:
+                pass
         try:
-            await self._ws.send_json({
-                "type": "typing",
-                "channel_id": chat_id,
-                "thread_root_id": thread_root_id,
-            })
+            await self._api(
+                "POST",
+                f"/v1/channels/{chat_id}/typing",
+                {"thread_root_id": thread_root_id},
+            )
         except Exception:
             pass
+
+    async def _get_active_typers(
+        self, channel_id: str, thread_root_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        try:
+            qs = f"?thread_root_id={thread_root_id}" if thread_root_id else ""
+            raw = await self._api("GET", f"/v1/channels/{channel_id}/typing{qs}")
+            if isinstance(raw, dict) and isinstance(raw.get("typers"), list):
+                return raw["typers"]
+        except Exception:
+            pass
+        return []
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         ch = await self._get_channel(chat_id)
@@ -683,20 +802,11 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             elif raw_msg.type in {raw_msg.type.ERROR, raw_msg.type.CLOSE, raw_msg.type.CLOSING, raw_msg.type.CLOSED}:
                 break
 
+    def _is_direct_mention(self, plain_text: str, body: Any) -> bool:
+        return is_direct_mention(plain_text, self._bot_handle, body, self._bot_user_id)
+
     def _mentions_me(self, plain_text: str, body: Any) -> bool:
-        if self._bot_handle:
-            pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(self._bot_handle)}(?:[^A-Za-z0-9_]|$)"
-            if re.search(pat, plain_text, flags=re.IGNORECASE):
-                return True
-        if re.search(r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)", plain_text, flags=re.IGNORECASE):
-            return True
-        if self._bot_user_id and body is not None:
-            try:
-                if f'"user_id":"{self._bot_user_id}"' in json.dumps(body, separators=(",", ":")):
-                    return True
-            except Exception:
-                pass
-        return False
+        return is_mentioned(plain_text, self._bot_handle, body, self._bot_user_id)
 
     def _strip_my_mention(self, text: str) -> str:
         if not self._bot_handle:
@@ -826,6 +936,61 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         lines.append(f"[msg={msg_id}{mentions_part}]")
         return "\n".join(lines) + f"\n{sender_str}: "
 
+    async def _fetch_live_room_snapshot(
+        self,
+        channel_id: str,
+        thread_root_id: Optional[str],
+        items: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        item_ids = {str(it.get("msg_id") or "") for it in items}
+        created_dates = sorted(
+            str(it.get("created_at") or "") for it in items if it.get("created_at")
+        )
+        oldest_ts = created_dates[0] if created_dates else ""
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        try:
+            msgs: list[dict[str, Any]] = []
+            if thread_root_id:
+                data = await self._api("GET", f"/v1/messages/{thread_root_id}?include_thread=true")
+                if isinstance(data, dict):
+                    if isinstance(data.get("message"), dict):
+                        msgs.append(data["message"])
+                    if isinstance(data.get("replies"), list):
+                        msgs.extend(data["replies"])
+            else:
+                raw = await self._api("GET", f"/v1/channels/{channel_id}/messages?limit=15")
+                if isinstance(raw, list):
+                    msgs = raw
+                elif isinstance(raw, dict) and isinstance(raw.get("messages"), list):
+                    msgs = raw["messages"]
+            typers = await self._get_active_typers(channel_id, thread_root_id)
+            filtered = [
+                m
+                for m in msgs
+                if isinstance(m, dict)
+                and m.get("id")
+                and str(m["id"]) not in item_ids
+                and (not oldest_ts or not m.get("created_at") or str(m["created_at"]) >= oldest_ts)
+            ]
+            filtered.sort(key=lambda m: str(m.get("created_at") or ""))
+            for m in filtered[-8:]:
+                aid = str(m.get("author_id") or m.get("sender_id") or "")
+                txt = str(m.get("plain_text") or m.get("text") or "").strip()
+                if txt and not is_hermes_system_notice(txt):
+                    u = await self._get_user(aid)
+                    dn = u.get("display_name") or u.get("handle") or aid
+                    h = u.get("handle") or aid
+                    room_update_lines.append(f"- {dn} (@{h}): {txt}")
+            for t in typers:
+                if str(t.get("user_id") or "") != self._bot_user_id:
+                    h = str(t.get("handle") or "")
+                    dn = str(t.get("display_name") or h)
+                    active_typers.append(f"{dn} (@{h})")
+        except Exception:
+            pass
+        return room_update_lines, active_typers
+
     async def _dispatch_items(self, items: list[dict[str, Any]]) -> None:
         if not items:
             return
@@ -843,6 +1008,14 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         msg = latest["msg"]
         msg_id = latest["msg_id"]
         chat_type = _CHANNEL_KIND_TO_CHAT_TYPE.get(ch_kind, "channel")
+
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        is_slash = len(items) == 1 and latest["clean_text"].startswith("/")
+        if not is_direct_1on1 and not is_slash:
+            room_update_lines, active_typers = await self._fetch_live_room_snapshot(
+                channel_id, str(thread_root_id) if thread_root_id else None, items
+            )
 
         if len(items) == 1:
             clean_text = latest["clean_text"]
@@ -876,6 +1049,13 @@ class BotBrainChatAdapter(BasePlatformAdapter):
                 len(items),
             )
             text = header + "\n".join(lines)
+
+        if not is_direct_1on1 and not is_slash:
+            if room_update_lines:
+                room_update_lines = [ln for ln in room_update_lines if ln not in text]
+            update_block = format_room_update_block(room_update_lines, active_typers)
+            if update_block:
+                text = text + update_block
 
         source = self.build_source(
             chat_id=channel_id,
@@ -915,17 +1095,25 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         if not peers:
             self._peer_typing.pop(bucket, None)
 
-    def _is_peer_typing(self, bucket: str) -> bool:
+    async def _is_peer_typing(
+        self,
+        bucket: str,
+        channel_id: str = "",
+        thread_root_id: Optional[str] = None,
+    ) -> bool:
         peers = self._peer_typing.get(bucket)
-        if not peers:
-            return False
-        now = time.monotonic()
-        for uid in [k for k, exp in peers.items() if exp <= now]:
-            peers.pop(uid, None)
-        if not peers:
+        if peers:
+            now = time.monotonic()
+            for uid in [k for k, exp in peers.items() if exp <= now]:
+                peers.pop(uid, None)
+            if peers:
+                return True
             self._peer_typing.pop(bucket, None)
-            return False
-        return True
+        if channel_id:
+            typers = await self._get_active_typers(channel_id, thread_root_id)
+            if any(str(t.get("user_id") or "") != self._bot_user_id for t in typers):
+                return True
+        return False
 
     def _schedule_batch_flush(self, bucket: str, delay_s: float) -> None:
         entry = self._pending_batches.get(bucket)
@@ -986,8 +1174,13 @@ class BotBrainChatAdapter(BasePlatformAdapter):
         now = time.monotonic()
         max_hold_s = max(self._group_debounce_ms, self._typing_hold_max_ms) / 1000.0
         waited = now - entry.get("first_at", now)
-        if self._is_peer_typing(bucket) and waited < max_hold_s:
-            step = max(0.2, min(1.5, max_hold_s - waited))
+        latest = entry["items"][-1] if entry.get("items") else {}
+        ch_id = str(latest.get("channel_id") or "")
+        thr_id = str(latest["thread_root_id"]) if latest.get("thread_root_id") else None
+        if await self._is_peer_typing(bucket, ch_id, thr_id) and waited < max_hold_s:
+            step_base = max(0.025, self._typing_step_ms / 1000.0)
+            jittered = step_base * (0.85 + random.random() * 0.4)
+            step = max(0.025, min(jittered, max_hold_s - waited))
             self._schedule_batch_flush(bucket, step)
             return
         self._pending_batches.pop(bucket, None)
@@ -1062,7 +1255,8 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             if channel_id.lower() not in allowed_channels and ch_name.lower() not in allowed_channels:
                 return
 
-        has_mention = self._mentions_me(plain_text, msg.get("body"))
+        direct_mention = self._is_direct_mention(plain_text, msg.get("body"))
+        has_mention = direct_mention or self._mentions_me(plain_text, msg.get("body"))
         other_mentions = self._extract_other_mentions(plain_text)
 
         auto_join_threads = _truthy(
@@ -1168,31 +1362,42 @@ class BotBrainChatAdapter(BasePlatformAdapter):
             "msg_id": msg_id,
             "clean_text": clean_text,
             "explicit_mentions": explicit_mentions,
+            "direct_mention": direct_mention,
+            "created_at": str(msg.get("created_at") or ""),
         }
 
-        if is_direct_1on1 or clean_text.startswith("/") or self._group_debounce_ms <= 0:
+        if is_direct_1on1 or clean_text.startswith("/"):
             self._spawn_serialized_dispatch(bucket, [item])
             return
 
         now = time.monotonic()
         debounce_s = self._group_debounce_ms / 1000.0
-        last_act = self._last_room_activity.get(bucket, 0.0)
         pending = self._pending_batches.get(bucket)
         busy = bucket in self._busy_rooms
 
-        # Leading-edge immediate flush for quiet rooms when idle
-        if not busy and pending is None and (has_mention or (now - last_act) >= debounce_s):
+        recently_participated = (now - self._last_spoke_at.get(bucket, 0.0)) < 300.0
+        delay_ms = compute_stagger_delay_ms(
+            is_direct=False,
+            direct_mention=direct_mention,
+            recently_participated=recently_participated,
+            min_ms=self._stagger_min_ms,
+            max_ms=self._stagger_max_ms,
+        )
+
+        # Direct @self_handle mention (or explicit 0ms stagger + 0ms debounce) dispatches immediately when idle
+        if not busy and pending is None and (direct_mention or (delay_ms == 0 and debounce_s == 0)):
             self._last_room_activity[bucket] = now
             self._spawn_serialized_dispatch(bucket, [item])
             return
 
-        # Trailing coalesce for rapid parallel bursts or messages arriving mid-turn
+        # Always buffer & stagger non-direct shared-room/broadcast messages so peers spread out organically
         if pending is None:
             pending = {"items": [], "task": None, "first_at": now}
             self._pending_batches[bucket] = pending
         pending["items"].append(item)
         if not busy:
-            self._schedule_batch_flush(bucket, min(0.25, debounce_s) if has_mention else debounce_s)
+            delay_s = min(0.25, debounce_s) if direct_mention else max(0.0, delay_ms / 1000.0)
+            self._schedule_batch_flush(bucket, delay_s)
 
 
 # --- Standalone out-of-process sender (for cron & send_message outside gateway) ---
@@ -1300,6 +1505,9 @@ _ENV_SPEC = (
     ("BBCHAT_ALLOWED_CHANNELS", "allowed_channels", str),
     ("BBCHAT_THREAD_BACKFILL_LIMIT", "thread_backfill_limit", str),
     ("BBCHAT_MAX_UNMENTIONED_BURST", "max_unmentioned_burst", str),
+    ("BBCHAT_TYPING_HOLD_MAX_MS", "typing_hold_max_ms", str),
+    ("BBCHAT_STAGGER_MIN_MS", "stagger_min_ms", str),
+    ("BBCHAT_STAGGER_MAX_MS", "stagger_max_ms", str),
 )
 
 _YAML_BRIDGE = (
@@ -1314,6 +1522,9 @@ _YAML_BRIDGE = (
     ("free_response_channels", "BBCHAT_FREE_RESPONSE_CHANNELS", "csv"),
     ("allowed_channels", "BBCHAT_ALLOWED_CHANNELS", "csv"),
     ("max_unmentioned_burst", "BBCHAT_MAX_UNMENTIONED_BURST", "str"),
+    ("typing_hold_max_ms", "BBCHAT_TYPING_HOLD_MAX_MS", "str"),
+    ("stagger_min_ms", "BBCHAT_STAGGER_MIN_MS", "str"),
+    ("stagger_max_ms", "BBCHAT_STAGGER_MAX_MS", "str"),
 )
 
 

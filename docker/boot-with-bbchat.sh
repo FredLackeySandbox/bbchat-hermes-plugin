@@ -23,12 +23,14 @@ else
        "${PLUGIN_DEST}/"
 fi
 
-# Sync bundled bbchat-hermes-skill into $HERMES_HOME/skills/
-if [ -f /opt/bbchat-plugin-src/skills/bbchat-hermes-skill/SKILL.md ]; then
-    mkdir -p "${HERMES_HOME_DIR}/skills/bbchat-hermes-skill"
-    cp /opt/bbchat-plugin-src/skills/bbchat-hermes-skill/SKILL.md \
-       "${HERMES_HOME_DIR}/skills/bbchat-hermes-skill/SKILL.md"
-fi
+# Sync bundled bbchat-hermes-skill and canonical bbchat-etiquette into $HERMES_HOME/skills/
+for SKILL_NAME in bbchat-hermes-skill bbchat-etiquette; do
+    if [ -f "/opt/bbchat-plugin-src/skills/${SKILL_NAME}/SKILL.md" ]; then
+        mkdir -p "${HERMES_HOME_DIR}/skills/${SKILL_NAME}"
+        cp "/opt/bbchat-plugin-src/skills/${SKILL_NAME}/SKILL.md" \
+           "${HERMES_HOME_DIR}/skills/${SKILL_NAME}/SKILL.md"
+    fi
+done
 
 # Ensure bbchat is enabled in Hermes plugin registry
 hermes plugins enable bbchat >/dev/null 2>&1 || true
